@@ -6343,7 +6343,8 @@ bool ImGui::ColorPicker4(const char* label, float col[4], ImGuiColorEditFlags fl
         InvisibleButton("hue", ImVec2(bars_width, sv_picker_size));
         if (IsItemActive() && !is_readonly)
         {
-            H = ImSaturate((io.MousePos.y - picker_pos.y) / (sv_picker_size - 1));
+            const float bar_y = ImSaturate((io.MousePos.y - picker_pos.y) / (sv_picker_size - 1));
+            H = ColorFermiHueBarToH(bar_y);
             value_changed = value_changed_h = true;
         }
     }
@@ -6481,11 +6482,12 @@ bool ImGui::ColorPicker4(const char* label, float col[4], ImGuiColorEditFlags fl
     const ImU32 col_black = IM_COL32(0,0,0,style_alpha8);
     const ImU32 col_white = IM_COL32(255,255,255,style_alpha8);
     const ImU32 col_midgrey = IM_COL32(128,128,128,style_alpha8);
-    const int hue_steps = 36;
-    ImU32 col_hues[36 + 1];
+    const int hue_steps = 96;
+    ImU32 col_hues[96 + 1];
     for (int i = 0; i <= hue_steps; ++i)
     {
-        const float hi = static_cast<float>(i) / static_cast<float>(hue_steps);
+        const float bar_y = static_cast<float>(i) / static_cast<float>(hue_steps);
+        const float hi = ColorFermiHueBarToH(bar_y);
         ImVec4 hc(1, 1, 1, style.Alpha);
         ColorConvertFermitoRGB(hi, 1.0f, ColorFermiCuspV(hi), hc.x, hc.y, hc.z);
         col_hues[i] = ColorConvertFloat4ToU32(hc);
@@ -6499,9 +6501,9 @@ bool ImGui::ColorPicker4(const char* label, float col[4], ImGuiColorEditFlags fl
 
     if (flags & ImGuiColorEditFlags_PickerHueWheel)
     {
-        // Render Hue Wheel (Fermi cusp colors along theta in [0, 2pi))
+        // Render Hue Wheel (Fermi cusp colors, arc-length parameterized starting at Red)
         const float aeps = 0.5f / wheel_r_outer; // Half a pixel arc length in radians (2pi cancels out).
-        const int segment_per_arc = ImMax(2, (int)wheel_r_outer / 36);
+        const int segment_per_arc = ImMax(1, (int)wheel_r_outer / 96);
         for (int n = 0; n < hue_steps; n++)
         {
             const float a0 = (n)     / (float)hue_steps * 2.0f * IM_PI - aeps;
@@ -6552,10 +6554,10 @@ bool ImGui::ColorPicker4(const char* label, float col[4], ImGuiColorEditFlags fl
         sv_cursor_pos.x = ImClamp(IM_ROUND(picker_pos.x + ImSaturate(S)     * sv_picker_size), picker_pos.x + 2, picker_pos.x + sv_picker_size - 2); // Sneakily prevent the circle to stick out too much
         sv_cursor_pos.y = ImClamp(IM_ROUND(picker_pos.y + ImSaturate(1 - V) * sv_picker_size), picker_pos.y + 2, picker_pos.y + sv_picker_size - 2);
 
-        // Render Hue Bar (Fermi cusp colors along theta in [0, 2pi))
+        // Render Hue Bar (Fermi cusp colors, uniform-JND arc-length parameterized, Red at top)
         for (int i = 0; i < hue_steps; ++i)
             draw_list->AddRectFilledMultiColor(ImVec2(bar0_pos_x, picker_pos.y + i * (sv_picker_size / hue_steps)), ImVec2(bar0_pos_x + bars_width, picker_pos.y + (i + 1) * (sv_picker_size / hue_steps)), col_hues[i], col_hues[i], col_hues[i + 1], col_hues[i + 1]);
-        float bar0_line_y = IM_ROUND(picker_pos.y + H * sv_picker_size);
+        float bar0_line_y = IM_ROUND(picker_pos.y + ColorFermiHToHueBar(H) * sv_picker_size);
         RenderFrameBorder(ImVec2(bar0_pos_x, picker_pos.y), ImVec2(bar0_pos_x + bars_width, picker_pos.y + sv_picker_size), 0.0f);
         RenderArrowsForVerticalBar(draw_list, ImVec2(bar0_pos_x - 1, bar0_line_y), ImVec2(bars_triangles_half_sz + 1, bars_triangles_half_sz), bars_width + 2.0f, style.Alpha);
     }

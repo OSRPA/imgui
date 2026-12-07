@@ -3144,6 +3144,8 @@ namespace
         double tau_grid[kNTau];
         float  rmax_table[kNTau][kNTheta + 1];
         float  cusp_v_table[kNTheta + 1];
+        double h_red_offset;            // Fermi H in [0,1) of pure sRGB Red (255,0,0) so Red sits at bar y=0
+        double arc_s_table[kNTheta + 1];// Cumulative normalized Riemannian arc length s(u_rot) in [0,1]
 
         FermiBoundaryAtlas()
         {
@@ -3167,7 +3169,8 @@ namespace
                 rmax_table[it][kNTheta] = rmax_table[it][0];
             }
 
-            // Precompute cusp lightness v_cusp(theta) = tau_grid[argmax_it rmax_table[it][ih]] / tau_max
+            // Sub-grid parabolic peak for cusp_v_table (eliminates discrete tau_grid banding)
+            double raw_v[kNTheta];
             for (int ih = 0; ih < kNTheta; ++ih)
             {
                 int best_it = 1;
@@ -3180,11 +3183,97 @@ namespace
                         best_it = it;
                     }
                 }
-                cusp_v_table[ih] = static_cast<float>(tau_grid[best_it] / tau_max);
+                double tau_peak = tau_grid[best_it];
+                if (best_it > 1 && best_it < kNTau - 2)
+                {
+                    const double y0 = rmax_table[best_it - 1][ih];
+                    const double y1 = rmax_table[best_it][ih];
+                    const double y2 = rmax_table[best_it + 1][ih];
+                    const double denom = (y0 - 2.0 * y1 + y2);
+                    if (fabs(denom) > 1e-9)
+                    {
+                        double d = 0.5 * (y0 - y2) / denom;
+                        if (d < -0.5) d = -0.5;
+                        if (d > 0.5) d = 0.5;
+                        const double t_lo = tau_grid[best_it - 1];
+                        const double t_hi = tau_grid[best_it + 1];
+                        tau_peak = tau_grid[best_it] + d * 0.5 * (t_hi - t_lo);
+                    }
+                }
+                raw_v[ih] = tau_peak / tau_max;
+            }
+            // 1-pass periodic [0.25, 0.5, 0.25] smooth on cusp_v_table
+            for (int ih = 0; ih < kNTheta; ++ih)
+            {
+                const int im = (ih + kNTheta - 1) % kNTheta;
+                const int ip = (ih + 1) % kNTheta;
+                cusp_v_table[ih] = static_cast<float>(0.25 * raw_v[im] + 0.5 * raw_v[ih] + 0.25 * raw_v[ip]);
             }
             cusp_v_table[kNTheta] = cusp_v_table[0];
+
+            // Compute exact Fermi H of pure sRGB Red (255, 0, 0) so Red sits at bar y=0
+            double tau_r, rad_r, th_r;
+            LinearSrgbNitsToFermi(kFermiYPeak, 0.0, 0.0, tau_r, rad_r, th_r);
+            h_red_offset = th_r / kFermiTwoPi;
+
+            // Cumulative Riemannian JND arc length along the cusp ridge starting at h_red_offset:
+            // ds = sqrt(d_tau^2 + d_r^2 + G(r) * d_theta^2), where sqrt(G(r)) = s / sqrt(1 + (alpha_H * s)^2)
+            constexpr double kAlphaH = 0.0038;
+            const double dth = kFermiTwoPi / static_cast<double>(kNTheta);
+            arc_s_table[0] = 0.0;
+            for (int i = 0; i < kNTheta; ++i)
+            {
+                const double h0 = fmod(h_red_offset + static_cast<double>(i) / static_cast<double>(kNTheta), 1.0);
+                const double h1 = fmod(h_red_offset + static_cast<double>(i + 1) / static_cast<double>(kNTheta), 1.0);
+                const double t0 = static_cast<double>(cusp_v_fast(h0)) * tau_max;
+                const double t1 = static_cast<double>(cusp_v_fast(h1)) * tau_max;
+                const double r0 = r_max_fast(t0, h0 * kFermiTwoPi);
+                const double r1 = r_max_fast(t1, h1 * kFermiTwoPi);
+                const double rm = 0.5 * (r0 + r1);
+                const double sh = sinh(kFermiAlphaC * rm) / kFermiAlphaC;
+                const double sqrt_G = sh / sqrt(1.0 + (kAlphaH * sh) * (kAlphaH * sh));
+                const double dt = t1 - t0;
+                const double dr = r1 - r0;
+                const double ds = sqrt(dt * dt + dr * dr + (sqrt_G * dth) * (sqrt_G * dth));
+                arc_s_table[i + 1] = arc_s_table[i] + ds;
+            }
+            const double total_s = (arc_s_table[kNTheta] > 1e-12) ? arc_s_table[kNTheta] : 1.0;
+            for (int i = 0; i <= kNTheta; ++i)
+                arc_s_table[i] /= total_s;
+            arc_s_table[kNTheta] = 1.0;
         }
 
+        float hue_bar_to_h(double bar_y) const
+        {
+            double y = fmod(bar_y, 1.0);
+            if (y < 0.0) y += 1.0;
+            int lo = 0, hi = kNTheta;
+            while (lo + 1 < hi)
+            {
+                const int mid = (lo + hi) >> 1;
+                if (arc_s_table[mid] <= y) lo = mid;
+                else hi = mid;
+            }
+            const double s0 = arc_s_table[lo];
+            const double s1 = arc_s_table[lo + 1];
+            const double w = (s1 > s0) ? ((y - s0) / (s1 - s0)) : 0.0;
+            const double u_rot = (static_cast<double>(lo) + w) / static_cast<double>(kNTheta);
+            double h = fmod(h_red_offset + u_rot, 1.0);
+            if (h < 0.0) h += 1.0;
+            return static_cast<float>(h);
+        }
+
+        float h_to_hue_bar(double h) const
+        {
+            double u_rot = fmod(h - h_red_offset, 1.0);
+            if (u_rot < 0.0) u_rot += 1.0;
+            const double f = u_rot * static_cast<double>(kNTheta);
+            int i = static_cast<int>(f);
+            if (i < 0) i = 0;
+            if (i >= kNTheta) i = kNTheta - 1;
+            const double w = f - static_cast<double>(i);
+            return static_cast<float>((1.0 - w) * arc_s_table[i] + w * arc_s_table[i + 1]);
+        }
         float cusp_v_fast(double h) const
         {
             double hn = fmod(h, 1.0);
@@ -3273,6 +3362,16 @@ float ImGui::ColorFermiCuspV(float h)
 {
     return GetFermiAtlas().cusp_v_fast(static_cast<double>(h));
 }
+float ImGui::ColorFermiHueBarToH(float bar_y)
+{
+    return GetFermiAtlas().hue_bar_to_h(static_cast<double>(bar_y));
+}
+
+float ImGui::ColorFermiHToHueBar(float h)
+{
+    return GetFermiAtlas().h_to_hue_bar(static_cast<double>(h));
+}
+
 
 
 void ImGui::ColorConvertRGBtoFermi(float r, float g, float b, float& out_h, float& out_u, float& out_v)
@@ -3284,9 +3383,13 @@ void ImGui::ColorConvertRGBtoFermi(float r, float g, float b, float& out_h, floa
 
     double tau, rad, theta;
     LinearSrgbNitsToFermi(rn, gn, bn, tau, rad, theta);
-    const double tol = (tau > 100.0) ? 0.25 : 1e-6;
-    double rm = FermiShootExact(tau, theta, 28, (rad > 0.0) ? rad : 0.0, 340.0, tol);
-    double u = (rm > 1e-12) ? (rad / rm) : 0.0;
+    double u = 0.0;
+    if (rad > 1e-4 && tau > 1e-4 && tau < at.tau_max - 1e-4)
+    {
+        const double tol = (tau > 100.0) ? 0.25 : 1e-6;
+        const double rm = FermiShootExact(tau, theta, 28, rad, 340.0, tol);
+        u = (rm > 1e-12) ? (rad / rm) : 0.0;
+    }
     if (u < 0.0) u = 0.0;
     if (u > 1.0) u = 1.0;
     double v = tau / at.tau_max;
