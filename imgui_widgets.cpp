@@ -6251,7 +6251,7 @@ bool ImGui::ColorPicker4(const char* label, float col[4], ImGuiColorEditFlags fl
     int components = (flags & ImGuiColorEditFlags_NoAlpha) ? 3 : 4;
     bool alpha_bar = (flags & ImGuiColorEditFlags_AlphaBar) && !(flags & ImGuiColorEditFlags_NoAlpha);
 
-    // Per-picker view mode stored in window state storage: 0 = Leaf (Chroma x Lightness), 1 = Cylinder (Hue x Chroma)
+    // Per-picker view mode: 0 = Leaf (Chroma x Lightness), 1 = Cylinder (Hue x Chroma), 2 = Slice (polar iso-lightness disc)
     ImGuiID view_mode_id = window->GetID("##fermi_view");
     int fermi_view_mode = window->StateStorage.GetInt(view_mode_id, 0);
     if (flags & ImGuiColorEditFlags_PickerHueBar)
@@ -6259,6 +6259,8 @@ bool ImGui::ColorPicker4(const char* label, float col[4], ImGuiColorEditFlags fl
         if (RadioButton("Leaf", fermi_view_mode == 0)) { fermi_view_mode = 0; window->StateStorage.SetInt(view_mode_id, 0); }
         SameLine(0.0f, style.ItemInnerSpacing.x * 2.0f);
         if (RadioButton("Cylinder", fermi_view_mode == 1)) { fermi_view_mode = 1; window->StateStorage.SetInt(view_mode_id, 1); }
+        SameLine(0.0f, style.ItemInnerSpacing.x * 2.0f);
+        if (RadioButton("Slice", fermi_view_mode == 2)) { fermi_view_mode = 2; window->StateStorage.SetInt(view_mode_id, 2); }
     }
 
     ImVec2 picker_pos = window->DC.CursorPos;
@@ -6360,7 +6362,7 @@ bool ImGui::ColorPicker4(const char* label, float col[4], ImGuiColorEditFlags fl
                 value_changed = value_changed_h = true;
             }
         }
-        else
+        else if (fermi_view_mode == 1)
         {
             // Cylinder view: 2D square = Hue (arc-length X) x Chroma (Y), vertical bar = Lightness (tau)
             InvisibleButton("hc", ImVec2(sv_picker_size, sv_picker_size));
@@ -6369,6 +6371,35 @@ bool ImGui::ColorPicker4(const char* label, float col[4], ImGuiColorEditFlags fl
                 const float bar_x = ImSaturate((io.MousePos.x - picker_pos.x) / (sv_picker_size - 1));
                 H = ColorFermiHueBarToH(bar_x);
                 S = 1.0f - ImSaturate((io.MousePos.y - picker_pos.y) / (sv_picker_size - 1));
+                value_changed = value_changed_h = value_changed_sv = true;
+            }
+            if (!(flags & ImGuiColorEditFlags_NoOptions))
+                OpenPopupOnItemClick("context", ImGuiPopupFlags_MouseButtonRight);
+
+            SetCursorScreenPos(ImVec2(bar0_pos_x, picker_pos.y));
+            InvisibleButton("lightness", ImVec2(bars_width, sv_picker_size));
+            if (IsItemActive() && !is_readonly)
+            {
+                V = 1.0f - ImSaturate((io.MousePos.y - picker_pos.y) / (sv_picker_size - 1));
+                ColorEditRestoreH(col, &H);
+                value_changed = value_changed_sv = true;
+            }
+        }
+        else
+        {
+            // Slice view: polar iso-lightness cross-section (angle = Hue, radius = Chroma u), vertical bar = Lightness (tau)
+            InvisibleButton("slice", ImVec2(sv_picker_size, sv_picker_size));
+            if (IsItemActive() && !is_readonly)
+            {
+                const float rad_max = sv_picker_size * 0.48f;
+                const ImVec2 center(picker_pos.x + sv_picker_size * 0.5f, picker_pos.y + sv_picker_size * 0.5f);
+                const float dx = io.MousePos.x - center.x;
+                const float dy = io.MousePos.y - center.y;
+                const float dist = ImSqrt(dx * dx + dy * dy);
+                float ang = ImAtan2(dy, dx) / (2.0f * IM_PI);
+                if (ang < 0.0f) ang += 1.0f;
+                H = ColorFermiHueBarToH(ang);
+                S = ImSaturate(dist / ImMax(rad_max, 1.0f));
                 value_changed = value_changed_h = value_changed_sv = true;
             }
             if (!(flags & ImGuiColorEditFlags_NoOptions))
@@ -6506,13 +6537,6 @@ bool ImGui::ColorPicker4(const char* label, float col[4], ImGuiColorEditFlags fl
             }
             PopID();
             EndGroup();
-            if (IsItemHovered())
-            {
-                const float tau_jnd = V * ColorFermiTauMax();
-                const float r_max_jnd = ColorFermiRMax(tau_jnd, H * 2.0f * IM_PI);
-                SetTooltip("Fermi Geodesic-Polar (BT.2100 ICtCp)\nHue: %.1f deg | Chroma: %.1f / %.1f JND | Lightness: %.1f JND",
-                    H * 360.0f, S * r_max_jnd, r_max_jnd, tau_jnd);
-            }
             if (fermi_changed)
             {
                 if (flags & ImGuiColorEditFlags_InputRGB)
@@ -6639,54 +6663,106 @@ bool ImGui::ColorPicker4(const char* label, float col[4], ImGuiColorEditFlags fl
     }
     else if (flags & ImGuiColorEditFlags_PickerHueBar)
     {
-        // Render 2D Fermi Grid (16x16 quads) + Vertical Bar
-        constexpr int sv_grid = 16;
-        ImU32 sv_cols[sv_grid + 1][sv_grid + 1];
-        if (fermi_view_mode == 0)
+        // Render 2D Fermi View (Leaf / Cylinder / Polar Slice) + Vertical Bar
+        if (fermi_view_mode == 2)
         {
-            // Leaf view: X = Chroma u [0..1], Y = Lightness tau [1..0]
-            for (int iy = 0; iy <= sv_grid; ++iy)
+            // Polar iso-lightness Slice: center = neutral grey at Lightness V, rim = gamut boundary u=1.0
+            draw_list->AddRectFilled(picker_pos, picker_pos + ImVec2(sv_picker_size, sv_picker_size), IM_COL32(22, 22, 26, style_alpha8));
+            const ImVec2 center(picker_pos.x + sv_picker_size * 0.5f, picker_pos.y + sv_picker_size * 0.5f);
+            const float rad_max = sv_picker_size * 0.48f;
+            constexpr int n_ang = 48;
+            constexpr int n_rad = 10;
+            ImU32 ring_cols[n_rad + 1][n_ang + 1];
+            for (int ia = 0; ia <= n_ang; ++ia)
             {
-                const float v_cell = 1.0f - static_cast<float>(iy) / static_cast<float>(sv_grid);
-                for (int ix = 0; ix <= sv_grid; ++ix)
+                const float h_a = ColorFermiHueBarToH(static_cast<float>(ia) / static_cast<float>(n_ang));
+                for (int ir = 0; ir <= n_rad; ++ir)
                 {
-                    const float u_cell = static_cast<float>(ix) / static_cast<float>(sv_grid);
+                    const float u_r = static_cast<float>(ir) / static_cast<float>(n_rad);
                     ImVec4 c(1, 1, 1, style.Alpha);
-                    ColorConvertFermitoRGB(H, u_cell, v_cell, c.x, c.y, c.z);
-                    sv_cols[iy][ix] = ColorConvertFloat4ToU32(c);
+                    ColorConvertFermitoRGB(h_a, u_r, V, c.x, c.y, c.z);
+                    ring_cols[ir][ia] = ColorConvertFloat4ToU32(c);
                 }
             }
+            const ImVec2 uv_white = GetFontTexUvWhitePixel();
+            for (int ir = 0; ir < n_rad; ++ir)
+            {
+                const float r0 = rad_max * (static_cast<float>(ir) / static_cast<float>(n_rad));
+                const float r1 = rad_max * (static_cast<float>(ir + 1) / static_cast<float>(n_rad));
+                for (int ia = 0; ia < n_ang; ++ia)
+                {
+                    const float a0 = (static_cast<float>(ia) / static_cast<float>(n_ang)) * 2.0f * IM_PI;
+                    const float a1 = (static_cast<float>(ia + 1) / static_cast<float>(n_ang)) * 2.0f * IM_PI;
+                    const ImVec2 p00(center.x + ImCos(a0) * r0, center.y + ImSin(a0) * r0);
+                    const ImVec2 p10(center.x + ImCos(a0) * r1, center.y + ImSin(a0) * r1);
+                    const ImVec2 p11(center.x + ImCos(a1) * r1, center.y + ImSin(a1) * r1);
+                    const ImVec2 p01(center.x + ImCos(a1) * r0, center.y + ImSin(a1) * r0);
+                    const ImDrawIdx idx = (ImDrawIdx)draw_list->_VtxCurrentIdx;
+                    draw_list->PrimReserve(6, 4);
+                    draw_list->PrimWriteVtx(p00, uv_white, ring_cols[ir][ia]);
+                    draw_list->PrimWriteVtx(p10, uv_white, ring_cols[ir + 1][ia]);
+                    draw_list->PrimWriteVtx(p11, uv_white, ring_cols[ir + 1][ia + 1]);
+                    draw_list->PrimWriteVtx(p01, uv_white, ring_cols[ir][ia + 1]);
+                    draw_list->PrimWriteIdx(idx); draw_list->PrimWriteIdx((ImDrawIdx)(idx + 1)); draw_list->PrimWriteIdx((ImDrawIdx)(idx + 2));
+                    draw_list->PrimWriteIdx(idx); draw_list->PrimWriteIdx((ImDrawIdx)(idx + 2)); draw_list->PrimWriteIdx((ImDrawIdx)(idx + 3));
+                }
+            }
+            draw_list->AddCircle(center, rad_max, col_midgrey, n_ang, 1.0f);
+            RenderFrameBorder(picker_pos, picker_pos + ImVec2(sv_picker_size, sv_picker_size), 0.0f);
+            const float ang = ColorFermiHToHueBar(H) * 2.0f * IM_PI;
+            const float r_cur = ImSaturate(S) * rad_max;
+            sv_cursor_pos = ImVec2(center.x + ImCos(ang) * r_cur, center.y + ImSin(ang) * r_cur);
         }
         else
         {
-            // Cylinder view: X = Arc-length Hue [0..1], Y = Chroma u [1..0] at fixed Lightness V
-            for (int ix = 0; ix <= sv_grid; ++ix)
+            constexpr int sv_grid = 16;
+            ImU32 sv_cols[sv_grid + 1][sv_grid + 1];
+            if (fermi_view_mode == 0)
             {
-                const float h_cell = ColorFermiHueBarToH(static_cast<float>(ix) / static_cast<float>(sv_grid));
+                // Leaf view: X = Chroma u [0..1], Y = Lightness tau [1..0]
                 for (int iy = 0; iy <= sv_grid; ++iy)
                 {
-                    const float u_cell = 1.0f - static_cast<float>(iy) / static_cast<float>(sv_grid);
-                    ImVec4 c(1, 1, 1, style.Alpha);
-                    ColorConvertFermitoRGB(h_cell, u_cell, V, c.x, c.y, c.z);
-                    sv_cols[iy][ix] = ColorConvertFloat4ToU32(c);
+                    const float v_cell = 1.0f - static_cast<float>(iy) / static_cast<float>(sv_grid);
+                    for (int ix = 0; ix <= sv_grid; ++ix)
+                    {
+                        const float u_cell = static_cast<float>(ix) / static_cast<float>(sv_grid);
+                        ImVec4 c(1, 1, 1, style.Alpha);
+                        ColorConvertFermitoRGB(H, u_cell, v_cell, c.x, c.y, c.z);
+                        sv_cols[iy][ix] = ColorConvertFloat4ToU32(c);
+                    }
                 }
             }
-        }
-        const float cell_sz = sv_picker_size / static_cast<float>(sv_grid);
-        for (int iy = 0; iy < sv_grid; ++iy)
-        {
-            const float y0 = picker_pos.y + static_cast<float>(iy) * cell_sz;
-            const float y1 = (iy == sv_grid - 1) ? (picker_pos.y + sv_picker_size) : (y0 + cell_sz);
-            for (int ix = 0; ix < sv_grid; ++ix)
+            else
             {
-                const float x0 = picker_pos.x + static_cast<float>(ix) * cell_sz;
-                const float x1 = (ix == sv_grid - 1) ? (picker_pos.x + sv_picker_size) : (x0 + cell_sz);
-                draw_list->AddRectFilledMultiColor(
-                    ImVec2(x0, y0), ImVec2(x1, y1),
-                    sv_cols[iy][ix], sv_cols[iy][ix + 1], sv_cols[iy + 1][ix + 1], sv_cols[iy + 1][ix]);
+                // Cylinder view: X = Arc-length Hue [0..1], Y = Chroma u [1..0] at fixed Lightness V
+                for (int ix = 0; ix <= sv_grid; ++ix)
+                {
+                    const float h_cell = ColorFermiHueBarToH(static_cast<float>(ix) / static_cast<float>(sv_grid));
+                    for (int iy = 0; iy <= sv_grid; ++iy)
+                    {
+                        const float u_cell = 1.0f - static_cast<float>(iy) / static_cast<float>(sv_grid);
+                        ImVec4 c(1, 1, 1, style.Alpha);
+                        ColorConvertFermitoRGB(h_cell, u_cell, V, c.x, c.y, c.z);
+                        sv_cols[iy][ix] = ColorConvertFloat4ToU32(c);
+                    }
+                }
             }
+            const float cell_sz = sv_picker_size / static_cast<float>(sv_grid);
+            for (int iy = 0; iy < sv_grid; ++iy)
+            {
+                const float y0 = picker_pos.y + static_cast<float>(iy) * cell_sz;
+                const float y1 = (iy == sv_grid - 1) ? (picker_pos.y + sv_picker_size) : (y0 + cell_sz);
+                for (int ix = 0; ix < sv_grid; ++ix)
+                {
+                    const float x0 = picker_pos.x + static_cast<float>(ix) * cell_sz;
+                    const float x1 = (ix == sv_grid - 1) ? (picker_pos.x + sv_picker_size) : (x0 + cell_sz);
+                    draw_list->AddRectFilledMultiColor(
+                        ImVec2(x0, y0), ImVec2(x1, y1),
+                        sv_cols[iy][ix], sv_cols[iy][ix + 1], sv_cols[iy + 1][ix + 1], sv_cols[iy + 1][ix]);
+                }
+            }
+            RenderFrameBorder(picker_pos, picker_pos + ImVec2(sv_picker_size, sv_picker_size), 0.0f);
         }
-        RenderFrameBorder(picker_pos, picker_pos + ImVec2(sv_picker_size, sv_picker_size), 0.0f);
 
         if (fermi_view_mode == 0)
         {
@@ -6702,9 +6778,11 @@ bool ImGui::ColorPicker4(const char* label, float col[4], ImGuiColorEditFlags fl
         }
         else
         {
-            sv_cursor_pos.x = ImClamp(IM_ROUND(picker_pos.x + ColorFermiHToHueBar(H) * sv_picker_size), picker_pos.x + 2, picker_pos.x + sv_picker_size - 2);
-            sv_cursor_pos.y = ImClamp(IM_ROUND(picker_pos.y + ImSaturate(1 - S)      * sv_picker_size), picker_pos.y + 2, picker_pos.y + sv_picker_size - 2);
-
+            if (fermi_view_mode == 1)
+            {
+                sv_cursor_pos.x = ImClamp(IM_ROUND(picker_pos.x + ColorFermiHToHueBar(H) * sv_picker_size), picker_pos.x + 2, picker_pos.x + sv_picker_size - 2);
+                sv_cursor_pos.y = ImClamp(IM_ROUND(picker_pos.y + ImSaturate(1 - S)      * sv_picker_size), picker_pos.y + 2, picker_pos.y + sv_picker_size - 2);
+            }
             // Vertical Lightness Bar (neutral JND tau from white at top to black at bottom)
             constexpr int lum_steps = 32;
             for (int i = 0; i < lum_steps; ++i)
