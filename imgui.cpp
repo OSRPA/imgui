@@ -2977,12 +2977,13 @@ namespace
     constexpr double kFermiAlphaC   = 0.0085;
     constexpr double kFermiYPeak    = 203.0;
     constexpr double kFermiTwoPi    = 6.28318530717958647692;
+    constexpr int    kFermiHueSteps = 96;
 
     // Combined linear sRGB -> BT.2100 LMS (normalized so D65 WHITE_XYZ -> [1, 1, 1])
     constexpr double kSrgbToLms2100[3][3] = {
-        { 0.295863631569, 0.623290968109, 0.081123891884 },
-        { 0.156180486027, 0.727257580327, 0.116411635313 },
-        { 0.035107934730, 0.156586563073, 0.808288905883 },
+        {  0.295863631569,  0.623290968109,  0.081123891884 },
+        {  0.156180486027,  0.727257580327,  0.116411635313 },
+        {  0.035107934730,  0.156586563073,  0.808288905883 },
     };
     constexpr double kLms2100ToSrgb[3][3] = {
         {  6.171106375462, -5.320535046313,  0.146912840459 },
@@ -3071,7 +3072,6 @@ namespace
         double ql = kSrgbToLms2100[0][0] * r_nits + kSrgbToLms2100[0][1] * g_nits + kSrgbToLms2100[0][2] * b_nits;
         double qm = kSrgbToLms2100[1][0] * r_nits + kSrgbToLms2100[1][1] * g_nits + kSrgbToLms2100[1][2] * b_nits;
         double qs = kSrgbToLms2100[2][0] * r_nits + kSrgbToLms2100[2][1] * g_nits + kSrgbToLms2100[2][2] * b_nits;
-        if (ql < 0.0) ql = 0.0;
         if (qm < 0.0) qm = 0.0;
         if (qs < 0.0) qs = 0.0;
 
@@ -3144,9 +3144,9 @@ namespace
         double tau_grid[kNTau];
         float  rmax_table[kNTau][kNTheta + 1];
         float  cusp_v_table[kNTheta + 1];
-        double h_red_offset;            // Fermi H in [0,1) of pure sRGB Red (255,0,0) so Red sits at bar y=0
+        double h_red_offset;            // Fermi H in [0,1) of pure Red (1,0,0) so Red sits at bar y=0
         double arc_s_table[kNTheta + 1];// Cumulative normalized Riemannian arc length s(u_rot) in [0,1]
-
+        ImVec4 hue_bar_rgb[kFermiHueSteps + 1]; // Precomputed 96-step uniform-JND cusp RGB table (zero per-frame cost)
         FermiBoundaryAtlas()
         {
             tau_max = kFermiKItp * FermiPqFwdNits(kFermiYPeak);
@@ -3241,6 +3241,25 @@ namespace
             for (int i = 0; i <= kNTheta; ++i)
                 arc_s_table[i] /= total_s;
             arc_s_table[kNTheta] = 1.0;
+
+            // Precompute 96-step uniform-JND cusp RGB table once per (gamut, y_peak)
+            for (int i = 0; i <= kFermiHueSteps; ++i)
+            {
+                const double bar_y = static_cast<double>(i) / static_cast<double>(kFermiHueSteps);
+                const double hi = static_cast<double>(hue_bar_to_h(bar_y));
+                const double vc = static_cast<double>(cusp_v_fast(hi));
+                const double tau = vc * tau_max;
+                const double th = hi * kFermiTwoPi;
+                const double tol = (tau > 100.0) ? 0.25 : 1e-6;
+                const double rm = FermiShootExact(tau, th, 24, 0.0, 340.0, tol);
+                double rn, gn, bn;
+                FermiToLinearSrgbNits(tau, rm, th, rn, gn, bn);
+                hue_bar_rgb[i] = ImVec4(
+                    static_cast<float>(FermiLinearToSrgb(rn / kFermiYPeak)),
+                    static_cast<float>(FermiLinearToSrgb(gn / kFermiYPeak)),
+                    static_cast<float>(FermiLinearToSrgb(bn / kFermiYPeak)),
+                    1.0f);
+            }
         }
 
         float hue_bar_to_h(double bar_y) const
@@ -3348,7 +3367,6 @@ ImGui::RGB ImGui::ColorConvertFermitoLinearSRGB(const Fermi f)
     FermiToLinearSrgbNits(static_cast<double>(f.tau), static_cast<double>(f.r), static_cast<double>(f.theta), r, g, b);
     return { static_cast<float>(r / kFermiYPeak), static_cast<float>(g / kFermiYPeak), static_cast<float>(b / kFermiYPeak) };
 }
-
 float ImGui::ColorFermiRMax(float tau, float theta)
 {
     return static_cast<float>(GetFermiAtlas().r_max_fast(static_cast<double>(tau), static_cast<double>(theta)));
@@ -3372,7 +3390,12 @@ float ImGui::ColorFermiHToHueBar(float h)
     return GetFermiAtlas().h_to_hue_bar(static_cast<double>(h));
 }
 
-
+const ImVec4* ImGui::ColorFermiHueBarTable(int* out_steps)
+{
+    if (out_steps)
+        *out_steps = kFermiHueSteps;
+    return GetFermiAtlas().hue_bar_rgb;
+}
 
 void ImGui::ColorConvertRGBtoFermi(float r, float g, float b, float& out_h, float& out_u, float& out_v)
 {
@@ -3380,7 +3403,6 @@ void ImGui::ColorConvertRGBtoFermi(float r, float g, float b, float& out_h, floa
     const double rn = FermiSrgbToLinear(static_cast<double>(r)) * kFermiYPeak;
     const double gn = FermiSrgbToLinear(static_cast<double>(g)) * kFermiYPeak;
     const double bn = FermiSrgbToLinear(static_cast<double>(b)) * kFermiYPeak;
-
     double tau, rad, theta;
     LinearSrgbNitsToFermi(rn, gn, bn, tau, rad, theta);
     double u = 0.0;

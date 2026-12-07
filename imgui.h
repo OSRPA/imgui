@@ -1079,6 +1079,7 @@ namespace ImGui
     IMGUI_API float         ColorFermiCuspV(float h);                                           // Normalized cusp lightness tau(theta)/tau_max for peak chroma at hue h in [0, 1]
     IMGUI_API float         ColorFermiHueBarToH(float bar_y);                                   // Map uniform-JND hue bar position [0,1] (Red at top) -> Fermi H in [0,1]
     IMGUI_API float         ColorFermiHToHueBar(float h);                                       // Inverse: Fermi H in [0,1] -> uniform-JND hue bar position [0,1]
+    IMGUI_API const ImVec4* ColorFermiHueBarTable(int* out_steps = NULL);                       // Precomputed 96-step uniform-JND cusp RGB table (zero per-frame CPU cost)
     IMGUI_API void          ColorConvertRGBtoFermi(float r, float g, float b, float& out_h, float& out_u, float& out_v);
     IMGUI_API void          ColorConvertFermitoRGB(float h, float u, float v, float& out_r, float& out_g, float& out_b);
     // Inputs Utilities: Raw Keyboard/Mouse/Gamepad Access

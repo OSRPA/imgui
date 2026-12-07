@@ -6253,7 +6253,10 @@ bool ImGui::ColorPicker4(const char* label, float col[4], ImGuiColorEditFlags fl
 
     // Per-picker view mode: 0 = Leaf (Chroma x Lightness), 1 = Cylinder (Hue x Chroma), 2 = Slice (polar iso-lightness disc)
     ImGuiID view_mode_id = window->GetID("##fermi_view");
+    ImGuiID lock_r_id = window->GetID("##fermi_lock_r");
+    ImGuiID locked_r_val_id = window->GetID("##fermi_locked_r");
     int fermi_view_mode = window->StateStorage.GetInt(view_mode_id, 0);
+    bool fermi_lock_r = window->StateStorage.GetBool(lock_r_id, false);
     if (flags & ImGuiColorEditFlags_PickerHueBar)
     {
         if (RadioButton("Leaf", fermi_view_mode == 0)) { fermi_view_mode = 0; window->StateStorage.SetInt(view_mode_id, 0); }
@@ -6261,8 +6264,19 @@ bool ImGui::ColorPicker4(const char* label, float col[4], ImGuiColorEditFlags fl
         if (RadioButton("Cylinder", fermi_view_mode == 1)) { fermi_view_mode = 1; window->StateStorage.SetInt(view_mode_id, 1); }
         SameLine(0.0f, style.ItemInnerSpacing.x * 2.0f);
         if (RadioButton("Slice", fermi_view_mode == 2)) { fermi_view_mode = 2; window->StateStorage.SetInt(view_mode_id, 2); }
+        SameLine(0.0f, style.ItemInnerSpacing.x * 2.0f);
+        if (Checkbox("Lock C", &fermi_lock_r))
+        {
+            window->StateStorage.SetBool(lock_r_id, fermi_lock_r);
+            if (fermi_lock_r)
+            {
+                float cur_h, cur_u, cur_v;
+                ColorConvertRGBtoFermi(col[0], col[1], col[2], cur_h, cur_u, cur_v);
+                const float rm = ColorFermiRMax(cur_v * ColorFermiTauMax(), cur_h * 2.0f * IM_PI);
+                window->StateStorage.SetFloat(locked_r_val_id, cur_u * rm);
+            }
+        }
     }
-
     ImVec2 picker_pos = window->DC.CursorPos;
     float square_sz = GetFrameHeight();
     float bars_width = square_sz; // Arbitrary smallish width of Hue/Lightness/Alpha picking bars
@@ -6359,6 +6373,12 @@ bool ImGui::ColorPicker4(const char* label, float col[4], ImGuiColorEditFlags fl
             {
                 const float bar_y = ImSaturate((io.MousePos.y - picker_pos.y) / (sv_picker_size - 1));
                 H = ColorFermiHueBarToH(bar_y);
+                if (fermi_lock_r)
+                {
+                    const float r_target = window->StateStorage.GetFloat(locked_r_val_id, 0.0f);
+                    const float rm = ColorFermiRMax(V * ColorFermiTauMax(), H * 2.0f * IM_PI);
+                    S = (rm > 1e-6f) ? ImSaturate(r_target / rm) : 0.0f;
+                }
                 value_changed = value_changed_h = true;
             }
         }
@@ -6598,14 +6618,13 @@ bool ImGui::ColorPicker4(const char* label, float col[4], ImGuiColorEditFlags fl
     const ImU32 col_black = IM_COL32(0,0,0,style_alpha8);
     const ImU32 col_white = IM_COL32(255,255,255,style_alpha8);
     const ImU32 col_midgrey = IM_COL32(128,128,128,style_alpha8);
-    const int hue_steps = 96;
+    int hue_steps = 96;
+    const ImVec4* hue_bar_tbl = ColorFermiHueBarTable(&hue_steps);
     ImU32 col_hues[96 + 1];
     for (int i = 0; i <= hue_steps; ++i)
     {
-        const float bar_y = static_cast<float>(i) / static_cast<float>(hue_steps);
-        const float hi = ColorFermiHueBarToH(bar_y);
-        ImVec4 hc(1, 1, 1, style.Alpha);
-        ColorConvertFermitoRGB(hi, 1.0f, ColorFermiCuspV(hi), hc.x, hc.y, hc.z);
+        ImVec4 hc = hue_bar_tbl[i];
+        hc.w = style.Alpha;
         col_hues[i] = ColorConvertFloat4ToU32(hc);
     }
 
