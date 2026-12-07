@@ -3386,8 +3386,12 @@ void ImGui::ColorConvertRGBtoFermi(float r, float g, float b, float& out_h, floa
     double u = 0.0;
     if (rad > 1e-4 && tau > 1e-4 && tau < at.tau_max - 1e-4)
     {
-        const double tol = (tau > 100.0) ? 0.25 : 1e-6;
-        const double rm = FermiShootExact(tau, theta, 28, rad, 340.0, tol);
+        double rm = at.r_max_fast(tau, theta);
+        if (rad >= rm * 0.95)
+        {
+            const double tol = (tau > 100.0) ? 0.25 : 1e-6;
+            rm = FermiShootExact(tau, theta, 28, rad, 340.0, tol);
+        }
         u = (rm > 1e-12) ? (rad / rm) : 0.0;
     }
     if (u < 0.0) u = 0.0;
@@ -3415,10 +3419,20 @@ void ImGui::ColorConvertFermitoRGB(float h, float u, float v, float& out_r, floa
 
     const double tau = vc * at.tau_max;
     const double theta = hc * kFermiTwoPi;
-    const double tol = (tau > 100.0) ? 0.25 : 1e-6;
-    const double rm = FermiShootExact(tau, theta, 28, 0.0, 340.0, tol);
+    double rm = at.r_max_fast(tau, theta);
     double r_nits, g_nits, b_nits;
+    if (uc >= 0.95 && tau > 1e-4 && tau < at.tau_max - 1e-4)
+    {
+        const double tol = (tau > 100.0) ? 0.25 : 1e-6;
+        rm = FermiShootExact(tau, theta, 28, 0.0, 340.0, tol);
+    }
     FermiToLinearSrgbNits(tau, uc * rm, theta, r_nits, g_nits, b_nits);
+    if (uc > 0.0 && !FermiContainsSrgbNits(r_nits, g_nits, b_nits, 0.25))
+    {
+        const double tol = (tau > 100.0) ? 0.25 : 1e-6;
+        rm = FermiShootExact(tau, theta, 28, 0.0, 340.0, tol);
+        FermiToLinearSrgbNits(tau, uc * rm, theta, r_nits, g_nits, b_nits);
+    }
 
     out_r = static_cast<float>(FermiLinearToSrgb(r_nits / kFermiYPeak));
     out_g = static_cast<float>(FermiLinearToSrgb(g_nits / kFermiYPeak));

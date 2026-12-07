@@ -6547,9 +6547,34 @@ bool ImGui::ColorPicker4(const char* label, float col[4], ImGuiColorEditFlags fl
     }
     else if (flags & ImGuiColorEditFlags_PickerHueBar)
     {
-        // Render SV Square
-        draw_list->AddRectFilledMultiColor(picker_pos, picker_pos + ImVec2(sv_picker_size, sv_picker_size), col_white, hue_color32, hue_color32, col_white);
-        draw_list->AddRectFilledMultiColor(picker_pos, picker_pos + ImVec2(sv_picker_size, sv_picker_size), 0, 0, col_black, col_black);
+        // Render SV Square as a 16x16 Fermi-sampled grid (true constant-hue leaf, zero sRGB chord warp)
+        constexpr int sv_grid = 16;
+        ImU32 sv_cols[sv_grid + 1][sv_grid + 1];
+        for (int iy = 0; iy <= sv_grid; ++iy)
+        {
+            const float v_cell = 1.0f - static_cast<float>(iy) / static_cast<float>(sv_grid);
+            for (int ix = 0; ix <= sv_grid; ++ix)
+            {
+                const float u_cell = static_cast<float>(ix) / static_cast<float>(sv_grid);
+                ImVec4 c(1, 1, 1, style.Alpha);
+                ColorConvertFermitoRGB(H, u_cell, v_cell, c.x, c.y, c.z);
+                sv_cols[iy][ix] = ColorConvertFloat4ToU32(c);
+            }
+        }
+        const float cell_sz = sv_picker_size / static_cast<float>(sv_grid);
+        for (int iy = 0; iy < sv_grid; ++iy)
+        {
+            const float y0 = picker_pos.y + static_cast<float>(iy) * cell_sz;
+            const float y1 = (iy == sv_grid - 1) ? (picker_pos.y + sv_picker_size) : (y0 + cell_sz);
+            for (int ix = 0; ix < sv_grid; ++ix)
+            {
+                const float x0 = picker_pos.x + static_cast<float>(ix) * cell_sz;
+                const float x1 = (ix == sv_grid - 1) ? (picker_pos.x + sv_picker_size) : (x0 + cell_sz);
+                draw_list->AddRectFilledMultiColor(
+                    ImVec2(x0, y0), ImVec2(x1, y1),
+                    sv_cols[iy][ix], sv_cols[iy][ix + 1], sv_cols[iy + 1][ix + 1], sv_cols[iy + 1][ix]);
+            }
+        }
         RenderFrameBorder(picker_pos, picker_pos + ImVec2(sv_picker_size, sv_picker_size), 0.0f);
         sv_cursor_pos.x = ImClamp(IM_ROUND(picker_pos.x + ImSaturate(S)     * sv_picker_size), picker_pos.x + 2, picker_pos.x + sv_picker_size - 2); // Sneakily prevent the circle to stick out too much
         sv_cursor_pos.y = ImClamp(IM_ROUND(picker_pos.y + ImSaturate(1 - V) * sv_picker_size), picker_pos.y + 2, picker_pos.y + sv_picker_size - 2);
