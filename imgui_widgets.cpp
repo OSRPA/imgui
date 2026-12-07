@@ -6250,9 +6250,20 @@ bool ImGui::ColorPicker4(const char* label, float col[4], ImGuiColorEditFlags fl
     // Setup
     int components = (flags & ImGuiColorEditFlags_NoAlpha) ? 3 : 4;
     bool alpha_bar = (flags & ImGuiColorEditFlags_AlphaBar) && !(flags & ImGuiColorEditFlags_NoAlpha);
+
+    // Per-picker view mode stored in window state storage: 0 = Leaf (Chroma x Lightness), 1 = Cylinder (Hue x Chroma)
+    ImGuiID view_mode_id = window->GetID("##fermi_view");
+    int fermi_view_mode = window->StateStorage.GetInt(view_mode_id, 0);
+    if (flags & ImGuiColorEditFlags_PickerHueBar)
+    {
+        if (RadioButton("Leaf", fermi_view_mode == 0)) { fermi_view_mode = 0; window->StateStorage.SetInt(view_mode_id, 0); }
+        SameLine(0.0f, style.ItemInnerSpacing.x * 2.0f);
+        if (RadioButton("Cylinder", fermi_view_mode == 1)) { fermi_view_mode = 1; window->StateStorage.SetInt(view_mode_id, 1); }
+    }
+
     ImVec2 picker_pos = window->DC.CursorPos;
     float square_sz = GetFrameHeight();
-    float bars_width = square_sz; // Arbitrary smallish width of Hue/Alpha picking bars
+    float bars_width = square_sz; // Arbitrary smallish width of Hue/Lightness/Alpha picking bars
     float sv_picker_size = ImMax(bars_width * 1, width - (alpha_bar ? 2 : 1) * (bars_width + style.ItemInnerSpacing.x)); // Saturation/Value picking box
     float bar0_pos_x = picker_pos.x + sv_picker_size + style.ItemInnerSpacing.x;
     float bar1_pos_x = bar0_pos_x + bars_width + style.ItemInnerSpacing.x;
@@ -6326,29 +6337,53 @@ bool ImGui::ColorPicker4(const char* label, float col[4], ImGuiColorEditFlags fl
     }
     else if (flags & ImGuiColorEditFlags_PickerHueBar)
     {
-        // SV rectangle logic
-        InvisibleButton("sv", ImVec2(sv_picker_size, sv_picker_size));
-        if (IsItemActive() && !is_readonly)
+        if (fermi_view_mode == 0)
         {
-            S = ImSaturate((io.MousePos.x - picker_pos.x) / (sv_picker_size - 1));
-            V = 1.0f - ImSaturate((io.MousePos.y - picker_pos.y) / (sv_picker_size - 1));
-            ColorEditRestoreH(col, &H); // Greatly reduces hue jitter and reset to 0 when hue == 255 and color is rapidly modified using SV square.
-            value_changed = value_changed_sv = true;
-        }
-        if (!(flags & ImGuiColorEditFlags_NoOptions))
-            OpenPopupOnItemClick("context", ImGuiPopupFlags_MouseButtonRight);
+            // Leaf view: 2D square = Chroma (S) x Lightness (V), vertical bar = Hue (uniform-JND arc-length)
+            InvisibleButton("sv", ImVec2(sv_picker_size, sv_picker_size));
+            if (IsItemActive() && !is_readonly)
+            {
+                S = ImSaturate((io.MousePos.x - picker_pos.x) / (sv_picker_size - 1));
+                V = 1.0f - ImSaturate((io.MousePos.y - picker_pos.y) / (sv_picker_size - 1));
+                ColorEditRestoreH(col, &H);
+                value_changed = value_changed_sv = true;
+            }
+            if (!(flags & ImGuiColorEditFlags_NoOptions))
+                OpenPopupOnItemClick("context", ImGuiPopupFlags_MouseButtonRight);
 
-        // Hue bar logic
-        SetCursorScreenPos(ImVec2(bar0_pos_x, picker_pos.y));
-        InvisibleButton("hue", ImVec2(bars_width, sv_picker_size));
-        if (IsItemActive() && !is_readonly)
+            SetCursorScreenPos(ImVec2(bar0_pos_x, picker_pos.y));
+            InvisibleButton("hue", ImVec2(bars_width, sv_picker_size));
+            if (IsItemActive() && !is_readonly)
+            {
+                const float bar_y = ImSaturate((io.MousePos.y - picker_pos.y) / (sv_picker_size - 1));
+                H = ColorFermiHueBarToH(bar_y);
+                value_changed = value_changed_h = true;
+            }
+        }
+        else
         {
-            const float bar_y = ImSaturate((io.MousePos.y - picker_pos.y) / (sv_picker_size - 1));
-            H = ColorFermiHueBarToH(bar_y);
-            value_changed = value_changed_h = true;
+            // Cylinder view: 2D square = Hue (arc-length X) x Chroma (Y), vertical bar = Lightness (tau)
+            InvisibleButton("hc", ImVec2(sv_picker_size, sv_picker_size));
+            if (IsItemActive() && !is_readonly)
+            {
+                const float bar_x = ImSaturate((io.MousePos.x - picker_pos.x) / (sv_picker_size - 1));
+                H = ColorFermiHueBarToH(bar_x);
+                S = 1.0f - ImSaturate((io.MousePos.y - picker_pos.y) / (sv_picker_size - 1));
+                value_changed = value_changed_h = value_changed_sv = true;
+            }
+            if (!(flags & ImGuiColorEditFlags_NoOptions))
+                OpenPopupOnItemClick("context", ImGuiPopupFlags_MouseButtonRight);
+
+            SetCursorScreenPos(ImVec2(bar0_pos_x, picker_pos.y));
+            InvisibleButton("lightness", ImVec2(bars_width, sv_picker_size));
+            if (IsItemActive() && !is_readonly)
+            {
+                V = 1.0f - ImSaturate((io.MousePos.y - picker_pos.y) / (sv_picker_size - 1));
+                ColorEditRestoreH(col, &H);
+                value_changed = value_changed_sv = true;
+            }
         }
     }
-
     // Alpha bar logic
     if (alpha_bar)
     {
@@ -6439,7 +6474,64 @@ bool ImGui::ColorPicker4(const char* label, float col[4], ImGuiColorEditFlags fl
                 value_changed = true;
             }
         if (flags & ImGuiColorEditFlags_DisplayHSV || (flags & ImGuiColorEditFlags_DisplayMask_) == 0)
-            value_changed |= ColorEdit4("##hsv", col, sub_flags | ImGuiColorEditFlags_DisplayHSV);
+        {
+            // Human-readable Fermi Geodesic-Polar controls: Hue (deg), Chroma (%), Lightness (%)
+            const float w_total = CalcItemWidth();
+            const float item_w = ImFloor((w_total - style.ItemInnerSpacing.x * 2.0f) / 3.0f);
+            float h_deg = ColorFermiHToHueBar(H) * 360.0f;
+            float c_pct = S * 100.0f;
+            float l_pct = V * 100.0f;
+            bool fermi_changed = false;
+            BeginGroup();
+            PushID("##fermi_hcl");
+            SetNextItemWidth(item_w);
+            if (DragFloat("##h", &h_deg, 0.5f, 0.0f, 360.0f, "H:%.1f\xC2\xB0", ImGuiSliderFlags_AlwaysClamp) && !is_readonly)
+            {
+                H = ColorFermiHueBarToH(h_deg / 360.0f);
+                fermi_changed = true;
+            }
+            SameLine(0.0f, style.ItemInnerSpacing.x);
+            SetNextItemWidth(item_w);
+            if (DragFloat("##c", &c_pct, 0.5f, 0.0f, 100.0f, "C:%.0f%%", ImGuiSliderFlags_AlwaysClamp) && !is_readonly)
+            {
+                S = c_pct * 0.01f;
+                fermi_changed = true;
+            }
+            SameLine(0.0f, style.ItemInnerSpacing.x);
+            SetNextItemWidth(w_total - (item_w + style.ItemInnerSpacing.x) * 2.0f);
+            if (DragFloat("##l", &l_pct, 0.5f, 0.0f, 100.0f, "L:%.0f%%", ImGuiSliderFlags_AlwaysClamp) && !is_readonly)
+            {
+                V = l_pct * 0.01f;
+                fermi_changed = true;
+            }
+            PopID();
+            EndGroup();
+            if (IsItemHovered())
+            {
+                const float tau_jnd = V * ColorFermiTauMax();
+                const float r_max_jnd = ColorFermiRMax(tau_jnd, H * 2.0f * IM_PI);
+                SetTooltip("Fermi Geodesic-Polar (BT.2100 ICtCp)\nHue: %.1f deg | Chroma: %.1f / %.1f JND | Lightness: %.1f JND",
+                    H * 360.0f, S * r_max_jnd, r_max_jnd, tau_jnd);
+            }
+            if (fermi_changed)
+            {
+                if (flags & ImGuiColorEditFlags_InputRGB)
+                {
+                    ColorConvertFermitoRGB(H, S, V, col[0], col[1], col[2]);
+                    g.ColorEditSavedHue = H;
+                    g.ColorEditSavedSat = S;
+                    g.ColorEditSavedID = g.ColorEditCurrentID;
+                    g.ColorEditSavedColor = ColorConvertFloat4ToU32(ImVec4(col[0], col[1], col[2], 0));
+                }
+                else if (flags & ImGuiColorEditFlags_InputHSV)
+                {
+                    col[0] = H;
+                    col[1] = S;
+                    col[2] = V;
+                }
+                value_changed = true;
+            }
+        }
         if (flags & ImGuiColorEditFlags_DisplayHex || (flags & ImGuiColorEditFlags_DisplayMask_) == 0)
             value_changed |= ColorEdit4("##hex", col, sub_flags | ImGuiColorEditFlags_DisplayHex);
         PopItemWidth();
@@ -6547,18 +6639,37 @@ bool ImGui::ColorPicker4(const char* label, float col[4], ImGuiColorEditFlags fl
     }
     else if (flags & ImGuiColorEditFlags_PickerHueBar)
     {
-        // Render SV Square as a 16x16 Fermi-sampled grid (true constant-hue leaf, zero sRGB chord warp)
+        // Render 2D Fermi Grid (16x16 quads) + Vertical Bar
         constexpr int sv_grid = 16;
         ImU32 sv_cols[sv_grid + 1][sv_grid + 1];
-        for (int iy = 0; iy <= sv_grid; ++iy)
+        if (fermi_view_mode == 0)
         {
-            const float v_cell = 1.0f - static_cast<float>(iy) / static_cast<float>(sv_grid);
+            // Leaf view: X = Chroma u [0..1], Y = Lightness tau [1..0]
+            for (int iy = 0; iy <= sv_grid; ++iy)
+            {
+                const float v_cell = 1.0f - static_cast<float>(iy) / static_cast<float>(sv_grid);
+                for (int ix = 0; ix <= sv_grid; ++ix)
+                {
+                    const float u_cell = static_cast<float>(ix) / static_cast<float>(sv_grid);
+                    ImVec4 c(1, 1, 1, style.Alpha);
+                    ColorConvertFermitoRGB(H, u_cell, v_cell, c.x, c.y, c.z);
+                    sv_cols[iy][ix] = ColorConvertFloat4ToU32(c);
+                }
+            }
+        }
+        else
+        {
+            // Cylinder view: X = Arc-length Hue [0..1], Y = Chroma u [1..0] at fixed Lightness V
             for (int ix = 0; ix <= sv_grid; ++ix)
             {
-                const float u_cell = static_cast<float>(ix) / static_cast<float>(sv_grid);
-                ImVec4 c(1, 1, 1, style.Alpha);
-                ColorConvertFermitoRGB(H, u_cell, v_cell, c.x, c.y, c.z);
-                sv_cols[iy][ix] = ColorConvertFloat4ToU32(c);
+                const float h_cell = ColorFermiHueBarToH(static_cast<float>(ix) / static_cast<float>(sv_grid));
+                for (int iy = 0; iy <= sv_grid; ++iy)
+                {
+                    const float u_cell = 1.0f - static_cast<float>(iy) / static_cast<float>(sv_grid);
+                    ImVec4 c(1, 1, 1, style.Alpha);
+                    ColorConvertFermitoRGB(h_cell, u_cell, V, c.x, c.y, c.z);
+                    sv_cols[iy][ix] = ColorConvertFloat4ToU32(c);
+                }
             }
         }
         const float cell_sz = sv_picker_size / static_cast<float>(sv_grid);
@@ -6576,15 +6687,44 @@ bool ImGui::ColorPicker4(const char* label, float col[4], ImGuiColorEditFlags fl
             }
         }
         RenderFrameBorder(picker_pos, picker_pos + ImVec2(sv_picker_size, sv_picker_size), 0.0f);
-        sv_cursor_pos.x = ImClamp(IM_ROUND(picker_pos.x + ImSaturate(S)     * sv_picker_size), picker_pos.x + 2, picker_pos.x + sv_picker_size - 2); // Sneakily prevent the circle to stick out too much
-        sv_cursor_pos.y = ImClamp(IM_ROUND(picker_pos.y + ImSaturate(1 - V) * sv_picker_size), picker_pos.y + 2, picker_pos.y + sv_picker_size - 2);
 
-        // Render Hue Bar (Fermi cusp colors, uniform-JND arc-length parameterized, Red at top)
-        for (int i = 0; i < hue_steps; ++i)
-            draw_list->AddRectFilledMultiColor(ImVec2(bar0_pos_x, picker_pos.y + i * (sv_picker_size / hue_steps)), ImVec2(bar0_pos_x + bars_width, picker_pos.y + (i + 1) * (sv_picker_size / hue_steps)), col_hues[i], col_hues[i], col_hues[i + 1], col_hues[i + 1]);
-        float bar0_line_y = IM_ROUND(picker_pos.y + ColorFermiHToHueBar(H) * sv_picker_size);
-        RenderFrameBorder(ImVec2(bar0_pos_x, picker_pos.y), ImVec2(bar0_pos_x + bars_width, picker_pos.y + sv_picker_size), 0.0f);
-        RenderArrowsForVerticalBar(draw_list, ImVec2(bar0_pos_x - 1, bar0_line_y), ImVec2(bars_triangles_half_sz + 1, bars_triangles_half_sz), bars_width + 2.0f, style.Alpha);
+        if (fermi_view_mode == 0)
+        {
+            sv_cursor_pos.x = ImClamp(IM_ROUND(picker_pos.x + ImSaturate(S)     * sv_picker_size), picker_pos.x + 2, picker_pos.x + sv_picker_size - 2);
+            sv_cursor_pos.y = ImClamp(IM_ROUND(picker_pos.y + ImSaturate(1 - V) * sv_picker_size), picker_pos.y + 2, picker_pos.y + sv_picker_size - 2);
+
+            // Vertical Hue Bar (96-step uniform-JND arc-length, Red at top)
+            for (int i = 0; i < hue_steps; ++i)
+                draw_list->AddRectFilledMultiColor(ImVec2(bar0_pos_x, picker_pos.y + i * (sv_picker_size / hue_steps)), ImVec2(bar0_pos_x + bars_width, picker_pos.y + (i + 1) * (sv_picker_size / hue_steps)), col_hues[i], col_hues[i], col_hues[i + 1], col_hues[i + 1]);
+            float bar0_line_y = IM_ROUND(picker_pos.y + ColorFermiHToHueBar(H) * sv_picker_size);
+            RenderFrameBorder(ImVec2(bar0_pos_x, picker_pos.y), ImVec2(bar0_pos_x + bars_width, picker_pos.y + sv_picker_size), 0.0f);
+            RenderArrowsForVerticalBar(draw_list, ImVec2(bar0_pos_x - 1, bar0_line_y), ImVec2(bars_triangles_half_sz + 1, bars_triangles_half_sz), bars_width + 2.0f, style.Alpha);
+        }
+        else
+        {
+            sv_cursor_pos.x = ImClamp(IM_ROUND(picker_pos.x + ColorFermiHToHueBar(H) * sv_picker_size), picker_pos.x + 2, picker_pos.x + sv_picker_size - 2);
+            sv_cursor_pos.y = ImClamp(IM_ROUND(picker_pos.y + ImSaturate(1 - S)      * sv_picker_size), picker_pos.y + 2, picker_pos.y + sv_picker_size - 2);
+
+            // Vertical Lightness Bar (neutral JND tau from white at top to black at bottom)
+            constexpr int lum_steps = 32;
+            for (int i = 0; i < lum_steps; ++i)
+            {
+                const float v0 = 1.0f - static_cast<float>(i) / static_cast<float>(lum_steps);
+                const float v1 = 1.0f - static_cast<float>(i + 1) / static_cast<float>(lum_steps);
+                ImVec4 c0(1, 1, 1, style.Alpha), c1(1, 1, 1, style.Alpha);
+                ColorConvertFermitoRGB(H, 0.0f, v0, c0.x, c0.y, c0.z);
+                ColorConvertFermitoRGB(H, 0.0f, v1, c1.x, c1.y, c1.z);
+                const ImU32 u0 = ColorConvertFloat4ToU32(c0);
+                const ImU32 u1 = ColorConvertFloat4ToU32(c1);
+                draw_list->AddRectFilledMultiColor(
+                    ImVec2(bar0_pos_x, picker_pos.y + i * (sv_picker_size / lum_steps)),
+                    ImVec2(bar0_pos_x + bars_width, picker_pos.y + (i + 1) * (sv_picker_size / lum_steps)),
+                    u0, u0, u1, u1);
+            }
+            float bar0_line_y = IM_ROUND(picker_pos.y + ImSaturate(1.0f - V) * sv_picker_size);
+            RenderFrameBorder(ImVec2(bar0_pos_x, picker_pos.y), ImVec2(bar0_pos_x + bars_width, picker_pos.y + sv_picker_size), 0.0f);
+            RenderArrowsForVerticalBar(draw_list, ImVec2(bar0_pos_x - 1, bar0_line_y), ImVec2(bars_triangles_half_sz + 1, bars_triangles_half_sz), bars_width + 2.0f, style.Alpha);
+        }
     }
 
     // Render cursor/preview circle (clamp S/V within 0..1 range because floating points colors may lead HSV values to be out of range)
