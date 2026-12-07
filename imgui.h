@@ -1076,6 +1076,7 @@ namespace ImGui
     IMGUI_API RGB           ColorConvertFermitoLinearSRGB(Fermi f);                             // Fermi (tau, r, theta) -> linear sRGB [0,1]
     IMGUI_API float         ColorFermiRMax(float tau, float theta);                             // Fast bilinear LUT lookup of r_max(tau, theta) in JNDs
     IMGUI_API float         ColorFermiTauMax();                                                 // Neutral-axis JND arc length at 203 nits white
+    IMGUI_API float         ColorFermiCuspV(float h);                                           // Normalized cusp lightness tau(theta)/tau_max for peak chroma at hue h in [0, 1]
     IMGUI_API void          ColorConvertRGBtoFermi(float r, float g, float b, float& out_h, float& out_u, float& out_v);
     IMGUI_API void          ColorConvertFermitoRGB(float h, float u, float v, float& out_r, float& out_g, float& out_b);
     // Inputs Utilities: Raw Keyboard/Mouse/Gamepad Access

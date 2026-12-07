@@ -3099,20 +3099,36 @@ namespace
         return (mn >= -tol) && (mx <= kFermiYPeak + tol);
     }
 
-    inline double FermiShootExact(double tau, double theta, int n_bisect = 24, double r_lo = 0.0, double r_hi = 340.0)
+    inline double FermiShootExact(double tau, double theta, int n_bisect = 24, double r_lo = 0.0, double r_hi = 340.0, double tol = 1e-6)
     {
         double lo = r_lo;
         double hi = r_hi;
         double r0, g0, b0;
         FermiToLinearSrgbNits(tau, lo, theta, r0, g0, b0);
-        if (!FermiContainsSrgbNits(r0, g0, b0, 1e-6))
+        if (!FermiContainsSrgbNits(r0, g0, b0, tol))
             return lo;
+        if (r_lo == 0.0 && tau > 1e-6)
+        {
+            constexpr int kScan = 32;
+            const double step = r_hi / static_cast<double>(kScan);
+            double best_lo = 0.0;
+            for (int i = 1; i <= kScan; ++i)
+            {
+                const double rt = step * static_cast<double>(i);
+                double rs, gs, bs;
+                FermiToLinearSrgbNits(tau, rt, theta, rs, gs, bs);
+                if (FermiContainsSrgbNits(rs, gs, bs, tol))
+                    best_lo = rt;
+            }
+            lo = best_lo;
+            hi = (best_lo + step < r_hi) ? (best_lo + step) : r_hi;
+        }
         for (int i = 0; i < n_bisect; ++i)
         {
             const double mid = 0.5 * (lo + hi);
             double rm, gm, bm;
             FermiToLinearSrgbNits(tau, mid, theta, rm, gm, bm);
-            if (FermiContainsSrgbNits(rm, gm, bm, 1e-6))
+            if (FermiContainsSrgbNits(rm, gm, bm, tol))
                 lo = mid;
             else
                 hi = mid;
@@ -3127,6 +3143,7 @@ namespace
         double tau_max;
         double tau_grid[kNTau];
         float  rmax_table[kNTau][kNTheta + 1];
+        float  cusp_v_table[kNTheta + 1];
 
         FermiBoundaryAtlas()
         {
@@ -3149,8 +3166,37 @@ namespace
                 }
                 rmax_table[it][kNTheta] = rmax_table[it][0];
             }
+
+            // Precompute cusp lightness v_cusp(theta) = tau_grid[argmax_it rmax_table[it][ih]] / tau_max
+            for (int ih = 0; ih < kNTheta; ++ih)
+            {
+                int best_it = 1;
+                float best_r = -1.0f;
+                for (int it = 1; it < kNTau - 1; ++it)
+                {
+                    if (rmax_table[it][ih] > best_r)
+                    {
+                        best_r = rmax_table[it][ih];
+                        best_it = it;
+                    }
+                }
+                cusp_v_table[ih] = static_cast<float>(tau_grid[best_it] / tau_max);
+            }
+            cusp_v_table[kNTheta] = cusp_v_table[0];
         }
 
+        float cusp_v_fast(double h) const
+        {
+            double hn = fmod(h, 1.0);
+            if (hn < 0.0)
+                hn += 1.0;
+            const double fh = hn * static_cast<double>(kNTheta);
+            int ih = static_cast<int>(fh);
+            if (ih < 0) ih = 0;
+            if (ih >= kNTheta) ih = kNTheta - 1;
+            const double wh = fh - static_cast<double>(ih);
+            return static_cast<float>((1.0 - wh) * cusp_v_table[ih] + wh * cusp_v_table[ih + 1]);
+        }
         double r_max_fast(double tau, double theta) const
         {
             if (tau <= 0.0 || tau >= tau_max)
@@ -3223,6 +3269,11 @@ float ImGui::ColorFermiTauMax()
 {
     return static_cast<float>(GetFermiAtlas().tau_max);
 }
+float ImGui::ColorFermiCuspV(float h)
+{
+    return GetFermiAtlas().cusp_v_fast(static_cast<double>(h));
+}
+
 
 void ImGui::ColorConvertRGBtoFermi(float r, float g, float b, float& out_h, float& out_u, float& out_v)
 {
@@ -3233,16 +3284,8 @@ void ImGui::ColorConvertRGBtoFermi(float r, float g, float b, float& out_h, floa
 
     double tau, rad, theta;
     LinearSrgbNitsToFermi(rn, gn, bn, tau, rad, theta);
-    double rm = at.r_max_fast(tau, theta);
-    if (rad > rm)
-        rm = FermiShootExact(tau, theta, 28, rad, 340.0);
-    else
-    {
-        double r_chk, g_chk, b_chk;
-        FermiToLinearSrgbNits(tau, rm, theta, r_chk, g_chk, b_chk);
-        if (!FermiContainsSrgbNits(r_chk, g_chk, b_chk, 1e-4))
-            rm = FermiShootExact(tau, theta, 28, 0.0, 340.0);
-    }
+    const double tol = (tau > 100.0) ? 0.25 : 1e-6;
+    double rm = FermiShootExact(tau, theta, 28, (rad > 0.0) ? rad : 0.0, 340.0, tol);
     double u = (rm > 1e-12) ? (rad / rm) : 0.0;
     if (u < 0.0) u = 0.0;
     if (u > 1.0) u = 1.0;
@@ -3269,11 +3312,9 @@ void ImGui::ColorConvertFermitoRGB(float h, float u, float v, float& out_r, floa
 
     const double tau = vc * at.tau_max;
     const double theta = hc * kFermiTwoPi;
-    double rm = at.r_max_fast(tau, theta);
+    const double tol = (tau > 100.0) ? 0.25 : 1e-6;
+    const double rm = FermiShootExact(tau, theta, 28, 0.0, 340.0, tol);
     double r_nits, g_nits, b_nits;
-    FermiToLinearSrgbNits(tau, rm, theta, r_nits, g_nits, b_nits);
-    if (!FermiContainsSrgbNits(r_nits, g_nits, b_nits, 1e-4))
-        rm = FermiShootExact(tau, theta, 28, 0.0, 340.0);
     FermiToLinearSrgbNits(tau, uc * rm, theta, r_nits, g_nits, b_nits);
 
     out_r = static_cast<float>(FermiLinearToSrgb(r_nits / kFermiYPeak));
