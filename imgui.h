@@ -1067,9 +1067,17 @@ namespace ImGui
     // Color Utilities
     IMGUI_API ImVec4        ColorConvertU32ToFloat4(ImU32 in);
     IMGUI_API ImU32         ColorConvertFloat4ToU32(const ImVec4& in);
-    IMGUI_API void          ColorConvertRGBtoHSV(float r, float g, float b, float& out_h, float& out_s, float& out_v);
-    IMGUI_API void          ColorConvertHSVtoRGB(float h, float s, float v, float& out_r, float& out_g, float& out_b);
-
+    // Fermi Geodesic-Polar (BT.2100 ICtCp on sRGB / BT.709 203 nits, LUT-accelerated)
+    // - Fermi: (tau in [0, tau_max], r in [0, r_max] JND, theta in [0, 2*pi))
+    // - Normalized cylinder: (h = theta/(2*pi) in [0,1], u = r/r_max in [0,1], v = tau/tau_max in [0,1])
+    struct Fermi { float tau, r, theta; };
+    struct RGB { float r, g, b; };
+    IMGUI_API Fermi         ColorConvertLinearSRGBtoFermi(RGB c);                               // Linear sRGB [0,1] -> Fermi (tau, r, theta)
+    IMGUI_API RGB           ColorConvertFermitoLinearSRGB(Fermi f);                             // Fermi (tau, r, theta) -> linear sRGB [0,1]
+    IMGUI_API float         ColorFermiRMax(float tau, float theta);                             // Fast bilinear LUT lookup of r_max(tau, theta) in JNDs
+    IMGUI_API float         ColorFermiTauMax();                                                 // Neutral-axis JND arc length at 203 nits white
+    IMGUI_API void          ColorConvertRGBtoFermi(float r, float g, float b, float& out_h, float& out_u, float& out_v);
+    IMGUI_API void          ColorConvertFermitoRGB(float h, float u, float v, float& out_r, float& out_g, float& out_b);
     // Inputs Utilities: Raw Keyboard/Mouse/Gamepad Access
     // - Consider using the Shortcut() function instead of IsKeyPressed()/IsKeyChordPressed()! Shortcut() is easier to use and better featured (can do focus routing check).
     // - the ImGuiKey enum contains all possible keyboard, mouse and gamepad inputs (e.g. ImGuiKey_A, ImGuiKey_MouseLeft, ImGuiKey_GamepadDpadUp...).
@@ -3063,9 +3071,8 @@ struct ImColor
     inline operator ImU32() const                                   { return ImGui::ColorConvertFloat4ToU32(Value); }
     inline operator ImVec4() const                                  { return Value; }
 
-    // FIXME-OBSOLETE: May need to obsolete/cleanup those helpers.
-    inline void    SetHSV(float h, float s, float v, float a = 1.0f){ ImGui::ColorConvertHSVtoRGB(h, s, v, Value.x, Value.y, Value.z); Value.w = a; }
-    static ImColor HSV(float h, float s, float v, float a = 1.0f)   { float r, g, b; ImGui::ColorConvertHSVtoRGB(h, s, v, r, g, b); return ImColor(r, g, b, a); }
+    inline void    SetFermi(float h, float u, float v, float alpha = 1.0f){ ImGui::ColorConvertFermitoRGB(h, u, v, Value.x, Value.y, Value.z); Value.w = alpha; }
+    static ImColor Fermi(float h, float u, float v, float alpha = 1.0f)   { float r, g, b; ImGui::ColorConvertFermitoRGB(h, u, v, r, g, b); return ImColor(r, g, b, alpha); }
 };
 
 //-----------------------------------------------------------------------------

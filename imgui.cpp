@@ -2962,55 +2962,323 @@ ImU32 ImGui::ColorConvertFloat4ToU32(const ImVec4& in)
     return out;
 }
 
-// Convert rgb floats ([0-1],[0-1],[0-1]) to hsv floats ([0-1],[0-1],[0-1]), from Foley & van Dam p592
-// Optimized http://lolengine.net/blog/2013/01/13/fast-rgb-to-hsv
-void ImGui::ColorConvertRGBtoHSV(float r, float g, float b, float& out_h, float& out_s, float& out_v)
+//-----------------------------------------------------------------------------
+// [SECTION] Fermi Geodesic-Polar Color Space (BT.2100 ICtCp, sRGB / BT.709 203 nits)
+//-----------------------------------------------------------------------------
+
+namespace
 {
-    float K = 0.0f;
-    if (g < b)
+    constexpr double kFermiPqM1     = 2610.0 / 16384.0;
+    constexpr double kFermiPqM2     = 2523.0 / 4096.0 * 128.0;
+    constexpr double kFermiPqC1     = 3424.0 / 4096.0;
+    constexpr double kFermiPqC2     = 2413.0 / 4096.0 * 32.0;
+    constexpr double kFermiPqC3     = 2392.0 / 4096.0 * 32.0;
+    constexpr double kFermiKItp     = 720.0;
+    constexpr double kFermiAlphaC   = 0.0085;
+    constexpr double kFermiYPeak    = 203.0;
+    constexpr double kFermiTwoPi    = 6.28318530717958647692;
+
+    // Combined linear sRGB -> BT.2100 LMS (normalized so D65 WHITE_XYZ -> [1, 1, 1])
+    constexpr double kSrgbToLms2100[3][3] = {
+        { 0.295863631569, 0.623290968109, 0.081123891884 },
+        { 0.156180486027, 0.727257580327, 0.116411635313 },
+        { 0.035107934730, 0.156586563073, 0.808288905883 },
+    };
+    constexpr double kLms2100ToSrgb[3][3] = {
+        {  6.171106375462, -5.320535046313,  0.146912840459 },
+        { -1.323394108762,  2.560021283638, -0.235877768553 },
+        { -0.011665463540, -0.264845818747,  1.276495910262 },
+    };
+
+    // BT.2124 scaled ITP matrix (I, T_s = 0.5*Ct, P_s = Cp) and inverse
+    constexpr double kLmspToItp[3][3] = {
+        { 0.500000000000,  0.500000000000,  0.000000000000 },
+        { 0.806884765625, -1.6617431640625, 0.8548583984375 },
+        { 4.378173828125, -4.245605468750, -0.132568359375 },
+    };
+    constexpr double kItpToLmsp[3][3] = {
+        { 1.000000000000,  0.017218074076,  0.111029625003 },
+        { 1.000000000000, -0.017218074076, -0.111029625003 },
+        { 1.000000000000,  1.120062671421, -0.320627174987 },
+    };
+
+    inline double FermiSrgbToLinear(double c)
     {
-        ImSwap(g, b);
-        K = -1.0f;
-    }
-    if (r < g)
-    {
-        ImSwap(r, g);
-        K = -2.0f / 6.0f - K;
+        if (c <= 0.0)
+            return 0.0;
+        if (c >= 1.0)
+            return 1.0;
+        if (c <= 0.04045)
+            return c / 12.92;
+        return pow((c + 0.055) / 1.055, 2.4);
     }
 
-    const float chroma = r - (g < b ? g : b);
-    out_h = ImFabs(K + (g - b) / (6.0f * chroma + 1e-20f));
-    out_s = chroma / (r + 1e-20f);
-    out_v = r;
+    inline double FermiLinearToSrgb(double c)
+    {
+        if (c <= 0.0)
+            return 0.0;
+        if (c >= 1.0)
+            return 1.0;
+        if (c <= 0.0031308)
+            return 12.92 * c;
+        return 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+    }
+
+    inline double FermiPqFwdNits(double L_nits)
+    {
+        const double y = (L_nits > 0.0) ? (L_nits / 10000.0) : 0.0;
+        const double ym = pow(y, kFermiPqM1);
+        return pow((kFermiPqC1 + kFermiPqC2 * ym) / (1.0 + kFermiPqC3 * ym), kFermiPqM2);
+    }
+
+    inline double FermiPqInvNits(double v)
+    {
+        if (v <= 0.0)
+            return 0.0;
+        if (v >= 1.0)
+            return 10000.0;
+        const double vm = pow(v, 1.0 / kFermiPqM2);
+        const double num = (vm > kFermiPqC1) ? (vm - kFermiPqC1) : 0.0;
+        const double den = kFermiPqC2 - kFermiPqC3 * vm;
+        return 10000.0 * pow(num / ((den > 1e-12) ? den : 1e-12), 1.0 / kFermiPqM1);
+    }
+
+    inline void FermiToLinearSrgbNits(double tau, double r, double theta, double& out_r, double& out_g, double& out_b)
+    {
+        double I = tau / kFermiKItp;
+        if (I < 0.0) I = 0.0;
+        if (I > 1.0) I = 1.0;
+        const double r_pos = (r > 0.0) ? r : 0.0;
+        const double C = (sinh(kFermiAlphaC * r_pos) / kFermiAlphaC) / kFermiKItp;
+        const double u1 = C * cos(theta);
+        const double u2 = C * sin(theta);
+
+        const double lp = kItpToLmsp[0][0] * I + kItpToLmsp[0][1] * u1 + kItpToLmsp[0][2] * u2;
+        const double mp = kItpToLmsp[1][0] * I + kItpToLmsp[1][1] * u1 + kItpToLmsp[1][2] * u2;
+        const double sp = kItpToLmsp[2][0] * I + kItpToLmsp[2][1] * u1 + kItpToLmsp[2][2] * u2;
+
+        const double ql = FermiPqInvNits(lp);
+        const double qm = FermiPqInvNits(mp);
+        const double qs = FermiPqInvNits(sp);
+
+        out_r = kLms2100ToSrgb[0][0] * ql + kLms2100ToSrgb[0][1] * qm + kLms2100ToSrgb[0][2] * qs;
+        out_g = kLms2100ToSrgb[1][0] * ql + kLms2100ToSrgb[1][1] * qm + kLms2100ToSrgb[1][2] * qs;
+        out_b = kLms2100ToSrgb[2][0] * ql + kLms2100ToSrgb[2][1] * qm + kLms2100ToSrgb[2][2] * qs;
+    }
+
+    inline void LinearSrgbNitsToFermi(double r_nits, double g_nits, double b_nits, double& out_tau, double& out_r, double& out_theta)
+    {
+        double ql = kSrgbToLms2100[0][0] * r_nits + kSrgbToLms2100[0][1] * g_nits + kSrgbToLms2100[0][2] * b_nits;
+        double qm = kSrgbToLms2100[1][0] * r_nits + kSrgbToLms2100[1][1] * g_nits + kSrgbToLms2100[1][2] * b_nits;
+        double qs = kSrgbToLms2100[2][0] * r_nits + kSrgbToLms2100[2][1] * g_nits + kSrgbToLms2100[2][2] * b_nits;
+        if (ql < 0.0) ql = 0.0;
+        if (qm < 0.0) qm = 0.0;
+        if (qs < 0.0) qs = 0.0;
+
+        const double lp = FermiPqFwdNits(ql);
+        const double mp = FermiPqFwdNits(qm);
+        const double sp = FermiPqFwdNits(qs);
+
+        const double u0 = kLmspToItp[0][0] * lp + kLmspToItp[0][1] * mp + kLmspToItp[0][2] * sp;
+        const double u1 = kLmspToItp[1][0] * lp + kLmspToItp[1][1] * mp + kLmspToItp[1][2] * sp;
+        const double u2 = kLmspToItp[2][0] * lp + kLmspToItp[2][1] * mp + kLmspToItp[2][2] * sp;
+
+        out_tau = kFermiKItp * u0;
+        const double kC = kFermiKItp * hypot(u1, u2);
+        out_r = asinh(kFermiAlphaC * kC) / kFermiAlphaC;
+        double th = atan2(u2, u1);
+        if (th < 0.0)
+            th += kFermiTwoPi;
+        out_theta = th;
+    }
+
+    inline bool FermiContainsSrgbNits(double r, double g, double b, double tol = 1e-6)
+    {
+        const double mn = (r < g ? (r < b ? r : b) : (g < b ? g : b));
+        const double mx = (r > g ? (r > b ? r : b) : (g > b ? g : b));
+        return (mn >= -tol) && (mx <= kFermiYPeak + tol);
+    }
+
+    inline double FermiShootExact(double tau, double theta, int n_bisect = 24, double r_lo = 0.0, double r_hi = 340.0)
+    {
+        double lo = r_lo;
+        double hi = r_hi;
+        double r0, g0, b0;
+        FermiToLinearSrgbNits(tau, lo, theta, r0, g0, b0);
+        if (!FermiContainsSrgbNits(r0, g0, b0, 1e-6))
+            return lo;
+        for (int i = 0; i < n_bisect; ++i)
+        {
+            const double mid = 0.5 * (lo + hi);
+            double rm, gm, bm;
+            FermiToLinearSrgbNits(tau, mid, theta, rm, gm, bm);
+            if (FermiContainsSrgbNits(rm, gm, bm, 1e-6))
+                lo = mid;
+            else
+                hi = mid;
+        }
+        return lo;
+    }
+
+    struct FermiBoundaryAtlas
+    {
+        static constexpr int kNTau = 80;
+        static constexpr int kNTheta = 180;
+        double tau_max;
+        double tau_grid[kNTau];
+        float  rmax_table[kNTau][kNTheta + 1];
+
+        FermiBoundaryAtlas()
+        {
+            tau_max = kFermiKItp * FermiPqFwdNits(kFermiYPeak);
+            for (int it = 0; it < kNTau; ++it)
+            {
+                const double u_lin = static_cast<double>(it) / static_cast<double>(kNTau - 1);
+                tau_grid[it] = tau_max * (1.0 - pow(1.0 - u_lin, 1.25));
+            }
+            tau_grid[0] = 0.0;
+            tau_grid[kNTau - 1] = tau_max;
+
+            for (int it = 0; it < kNTau; ++it)
+            {
+                const double tau = tau_grid[it];
+                for (int ih = 0; ih < kNTheta; ++ih)
+                {
+                    const double th = (static_cast<double>(ih) / static_cast<double>(kNTheta)) * kFermiTwoPi;
+                    rmax_table[it][ih] = static_cast<float>(FermiShootExact(tau, th, 24, 0.0, 340.0));
+                }
+                rmax_table[it][kNTheta] = rmax_table[it][0];
+            }
+        }
+
+        double r_max_fast(double tau, double theta) const
+        {
+            if (tau <= 0.0 || tau >= tau_max)
+                return 0.0;
+
+            double th = fmod(theta, kFermiTwoPi);
+            if (th < 0.0)
+                th += kFermiTwoPi;
+
+            int lo = 0;
+            int hi = kNTau - 1;
+            while (lo + 1 < hi)
+            {
+                const int mid = (lo + hi) >> 1;
+                if (tau_grid[mid] <= tau)
+                    lo = mid;
+                else
+                    hi = mid;
+            }
+            const int it = lo;
+            const double t0 = tau_grid[it];
+            const double t1 = tau_grid[it + 1];
+            const double wt = (t1 > t0) ? ((tau - t0) / (t1 - t0)) : 0.0;
+
+            const double fh = th * (static_cast<double>(kNTheta) / kFermiTwoPi);
+            int ih = static_cast<int>(fh);
+            if (ih < 0) ih = 0;
+            if (ih >= kNTheta) ih = kNTheta - 1;
+            const double wh = fh - static_cast<double>(ih);
+
+            const double v00 = rmax_table[it][ih];
+            const double v01 = rmax_table[it][ih + 1];
+            const double v10 = rmax_table[it + 1][ih];
+            const double v11 = rmax_table[it + 1][ih + 1];
+            const double val = (1.0 - wt) * ((1.0 - wh) * v00 + wh * v01) + wt * ((1.0 - wh) * v10 + wh * v11);
+            return (val > 0.0) ? val : 0.0;
+        }
+    };
+
+    inline const FermiBoundaryAtlas& GetFermiAtlas()
+    {
+        static const FermiBoundaryAtlas atlas;
+        return atlas;
+    }
+} // namespace
+
+ImGui::Fermi ImGui::ColorConvertLinearSRGBtoFermi(const RGB c)
+{
+    double tau, r, theta;
+    LinearSrgbNitsToFermi(static_cast<double>(c.r) * kFermiYPeak,
+                          static_cast<double>(c.g) * kFermiYPeak,
+                          static_cast<double>(c.b) * kFermiYPeak,
+                          tau, r, theta);
+    return { static_cast<float>(tau), static_cast<float>(r), static_cast<float>(theta) };
 }
 
-// Convert hsv floats ([0-1],[0-1],[0-1]) to rgb floats ([0-1],[0-1],[0-1]), from Foley & van Dam p593
-// also http://en.wikipedia.org/wiki/HSL_and_HSV
-void ImGui::ColorConvertHSVtoRGB(float h, float s, float v, float& out_r, float& out_g, float& out_b)
+ImGui::RGB ImGui::ColorConvertFermitoLinearSRGB(const Fermi f)
 {
-    if (s == 0.0f)
-    {
-        // gray
-        out_r = out_g = out_b = v;
-        return;
-    }
+    double r, g, b;
+    FermiToLinearSrgbNits(static_cast<double>(f.tau), static_cast<double>(f.r), static_cast<double>(f.theta), r, g, b);
+    return { static_cast<float>(r / kFermiYPeak), static_cast<float>(g / kFermiYPeak), static_cast<float>(b / kFermiYPeak) };
+}
 
-    h = ImFmod(h, 1.0f) / (60.0f / 360.0f);
-    int   i = (int)h;
-    float f = h - (float)i;
-    float p = v * (1.0f - s);
-    float q = v * (1.0f - s * f);
-    float t = v * (1.0f - s * (1.0f - f));
+float ImGui::ColorFermiRMax(float tau, float theta)
+{
+    return static_cast<float>(GetFermiAtlas().r_max_fast(static_cast<double>(tau), static_cast<double>(theta)));
+}
 
-    switch (i)
+float ImGui::ColorFermiTauMax()
+{
+    return static_cast<float>(GetFermiAtlas().tau_max);
+}
+
+void ImGui::ColorConvertRGBtoFermi(float r, float g, float b, float& out_h, float& out_u, float& out_v)
+{
+    const FermiBoundaryAtlas& at = GetFermiAtlas();
+    const double rn = FermiSrgbToLinear(static_cast<double>(r)) * kFermiYPeak;
+    const double gn = FermiSrgbToLinear(static_cast<double>(g)) * kFermiYPeak;
+    const double bn = FermiSrgbToLinear(static_cast<double>(b)) * kFermiYPeak;
+
+    double tau, rad, theta;
+    LinearSrgbNitsToFermi(rn, gn, bn, tau, rad, theta);
+    double rm = at.r_max_fast(tau, theta);
+    if (rad > rm)
+        rm = FermiShootExact(tau, theta, 28, rad, 340.0);
+    else
     {
-    case 0: out_r = v; out_g = t; out_b = p; break;
-    case 1: out_r = q; out_g = v; out_b = p; break;
-    case 2: out_r = p; out_g = v; out_b = t; break;
-    case 3: out_r = p; out_g = q; out_b = v; break;
-    case 4: out_r = t; out_g = p; out_b = v; break;
-    case 5: default: out_r = v; out_g = p; out_b = q; break;
+        double r_chk, g_chk, b_chk;
+        FermiToLinearSrgbNits(tau, rm, theta, r_chk, g_chk, b_chk);
+        if (!FermiContainsSrgbNits(r_chk, g_chk, b_chk, 1e-4))
+            rm = FermiShootExact(tau, theta, 28, 0.0, 340.0);
     }
+    double u = (rm > 1e-12) ? (rad / rm) : 0.0;
+    if (u < 0.0) u = 0.0;
+    if (u > 1.0) u = 1.0;
+    double v = tau / at.tau_max;
+    if (v < 0.0) v = 0.0;
+    if (v > 1.0) v = 1.0;
+
+    out_h = static_cast<float>(theta / kFermiTwoPi);
+    out_u = static_cast<float>(u);
+    out_v = static_cast<float>(v);
+}
+
+void ImGui::ColorConvertFermitoRGB(float h, float u, float v, float& out_r, float& out_g, float& out_b)
+{
+    const FermiBoundaryAtlas& at = GetFermiAtlas();
+    double vc = static_cast<double>(v);
+    if (vc < 0.0) vc = 0.0;
+    if (vc > 1.0) vc = 1.0;
+    double uc = static_cast<double>(u);
+    if (uc < 0.0) uc = 0.0;
+    if (uc > 1.0) uc = 1.0;
+    double hc = fmod(static_cast<double>(h), 1.0);
+    if (hc < 0.0) hc += 1.0;
+
+    const double tau = vc * at.tau_max;
+    const double theta = hc * kFermiTwoPi;
+    double rm = at.r_max_fast(tau, theta);
+    double r_nits, g_nits, b_nits;
+    FermiToLinearSrgbNits(tau, rm, theta, r_nits, g_nits, b_nits);
+    if (!FermiContainsSrgbNits(r_nits, g_nits, b_nits, 1e-4))
+        rm = FermiShootExact(tau, theta, 28, 0.0, 340.0);
+    FermiToLinearSrgbNits(tau, uc * rm, theta, r_nits, g_nits, b_nits);
+
+    out_r = static_cast<float>(FermiLinearToSrgb(r_nits / kFermiYPeak));
+    out_g = static_cast<float>(FermiLinearToSrgb(g_nits / kFermiYPeak));
+    out_b = static_cast<float>(FermiLinearToSrgb(b_nits / kFermiYPeak));
 }
 
 //-----------------------------------------------------------------------------
@@ -16860,7 +17128,7 @@ void ImGui::UpdateDebugToolFlashStyleColor()
     ImGuiContext& g = *GImGui;
     if (g.DebugFlashStyleColorTime <= 0.0f)
         return;
-    ColorConvertHSVtoRGB(ImCos(g.DebugFlashStyleColorTime * 6.0f) * 0.5f + 0.5f, 0.5f, 0.5f, g.Style.Colors[g.DebugFlashStyleColorIdx].x, g.Style.Colors[g.DebugFlashStyleColorIdx].y, g.Style.Colors[g.DebugFlashStyleColorIdx].z);
+    ColorConvertFermitoRGB(ImCos(g.DebugFlashStyleColorTime * 6.0f) * 0.5f + 0.5f, 0.5f, 0.5f, g.Style.Colors[g.DebugFlashStyleColorIdx].x, g.Style.Colors[g.DebugFlashStyleColorIdx].y, g.Style.Colors[g.DebugFlashStyleColorIdx].z);
     g.Style.Colors[g.DebugFlashStyleColorIdx].w = 1.0f;
     if ((g.DebugFlashStyleColorTime -= g.IO.DeltaTime) <= 0.0f)
         DebugFlashStyleColorStop();
@@ -17746,9 +18014,9 @@ bool ImGui::DebugBreakButton(const char* label, const char* description_of_locat
     DebugBreakButtonTooltip(false, description_of_location);
 
     ImVec4 col4f = GetStyleColorVec4(hovered ? ImGuiCol_ButtonHovered : ImGuiCol_Button);
-    ImVec4 hsv;
-    ColorConvertRGBtoHSV(col4f.x, col4f.y, col4f.z, hsv.x, hsv.y, hsv.z);
-    ColorConvertHSVtoRGB(hsv.x + 0.20f, hsv.y, hsv.z, col4f.x, col4f.y, col4f.z);
+    ImVec4 fermi;
+    ColorConvertRGBtoFermi(col4f.x, col4f.y, col4f.z, fermi.x, fermi.y, fermi.z);
+    ColorConvertFermitoRGB(fermi.x + 0.20f, fermi.y, fermi.z, col4f.x, col4f.y, col4f.z);
 
     RenderNavCursor(bb, id);
     RenderFrame(bb.Min, bb.Max, GetColorU32(col4f), true, g.Style.FrameRounding);
