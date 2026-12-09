@@ -1075,6 +1075,7 @@ namespace ImGui
     IMGUI_API Fermi         ColorConvertLinearSRGBtoFermi(RGB c);                               // Linear sRGB [0,1] -> Fermi (tau, r, theta)
     IMGUI_API RGB           ColorConvertFermitoLinearSRGB(Fermi f);                             // Fermi (tau, r, theta) -> linear sRGB [0,1]
     IMGUI_API float         ColorFermiRMax(float tau, float theta);                             // Fast bilinear LUT lookup of r_max(tau, theta) in JNDs
+    IMGUI_API float         ColorFermiGlobalRMax();                                             // Global peak gamut chroma radius r_max across all (tau, theta) in JNDs
     IMGUI_API float         ColorFermiTauMax();                                                 // Neutral-axis JND arc length at 203 nits white
     IMGUI_API float         ColorFermiCuspV(float h);                                           // Normalized cusp lightness tau(theta)/tau_max for peak chroma at hue h in [0, 1]
     IMGUI_API float         ColorFermiHueBarToH(float bar_y);                                   // Map uniform-JND hue bar position [0,1] (Red at top) -> Fermi H in [0,1]

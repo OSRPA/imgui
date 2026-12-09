@@ -3141,6 +3141,7 @@ namespace
         static constexpr int kNTau = 80;
         static constexpr int kNTheta = 180;
         double tau_max;
+        double global_r_max;
         double tau_grid[kNTau];
         float  rmax_table[kNTau][kNTheta + 1];
         float  cusp_v_table[kNTheta + 1];
@@ -3168,6 +3169,11 @@ namespace
                 }
                 rmax_table[it][kNTheta] = rmax_table[it][0];
             }
+            global_r_max = 1.0;
+            for (int it = 0; it < kNTau; ++it)
+                for (int ih = 0; ih < kNTheta; ++ih)
+                    if (rmax_table[it][ih] > global_r_max)
+                        global_r_max = rmax_table[it][ih];
 
             // Sub-grid parabolic peak for cusp_v_table (eliminates discrete tau_grid banding)
             double raw_v[kNTheta];
@@ -3370,6 +3376,10 @@ ImGui::RGB ImGui::ColorConvertFermitoLinearSRGB(const Fermi f)
 float ImGui::ColorFermiRMax(float tau, float theta)
 {
     return static_cast<float>(GetFermiAtlas().r_max_fast(static_cast<double>(tau), static_cast<double>(theta)));
+}
+float ImGui::ColorFermiGlobalRMax()
+{
+    return static_cast<float>(GetFermiAtlas().global_r_max);
 }
 
 float ImGui::ColorFermiTauMax()
