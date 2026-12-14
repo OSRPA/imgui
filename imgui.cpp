@@ -2964,267 +2964,432 @@ ImU32 ImGui::ColorConvertFloat4ToU32(const ImVec4& in)
 
 //-----------------------------------------------------------------------------
 // [SECTION] Fermi Geodesic-Polar Color Space (BT.2100 ICtCp, sRGB / BT.709 203 nits)
+// 1:1 parity with webgpucode/fermi_riemannian.wgsl & fermi_riemannian_simd128.hpp
 //-----------------------------------------------------------------------------
 
 namespace
 {
-    constexpr double kFermiPqM1     = 2610.0 / 16384.0;
-    constexpr double kFermiPqM2     = 2523.0 / 4096.0 * 128.0;
-    constexpr double kFermiPqC1     = 3424.0 / 4096.0;
-    constexpr double kFermiPqC2     = 2413.0 / 4096.0 * 32.0;
-    constexpr double kFermiPqC3     = 2392.0 / 4096.0 * 32.0;
-    constexpr double kFermiKItp     = 720.0;
-    constexpr double kFermiAlphaC   = 0.0085;
-    constexpr double kFermiYPeak    = 203.0;
-    constexpr double kFermiTwoPi    = 6.28318530717958647692;
-    constexpr int    kFermiHueSteps = 96;
+    constexpr double kFermiPqM1       = 2610.0 / 16384.0;
+    constexpr double kFermiPqInvM1    = 16384.0 / 2610.0;
+    constexpr double kFermiPqM2       = (2523.0 / 4096.0) * 128.0;
+    constexpr double kFermiPqInvM2    = 4096.0 / (2523.0 * 128.0);
+    constexpr double kFermiPqC1       = 3424.0 / 4096.0;
+    constexpr double kFermiPqC2       = (2413.0 / 4096.0) * 32.0;
+    constexpr double kFermiPqC3       = (2392.0 / 4096.0) * 32.0;
+    constexpr double kFermiKItp       = 720.0;
+    constexpr double kFermiInvKItp    = 1.0 / 720.0;
+    constexpr double kFermiK2Itp      = 720.0 * 720.0;
+    constexpr double kFermiYPeak      = 203.0;
+    constexpr double kFermiTwoPi      = 6.28318530717958647692;
+    constexpr double kFermiSr0AlphaC  = 0.0085;
+    constexpr double kFermiSr0AlphaH  = 0.0038;
+    constexpr double kFermiSr1AlphaC  = 0.0401;
+    constexpr double kFermiSr1AlphaH  = 0.0210;
+    constexpr double kFermiSr1Ki      = 0.358;
+    constexpr double kFermiSr1Beta    = 1.671;
+    constexpr double kFermiSr1Shear   = 0.291;
+    constexpr double kFermiSr1GammaI  = 0.418;
+    constexpr double kFermiLamDr      = 0.08724;
+    constexpr double kFermiInvLamDr   = 1.0 / 0.08724;
+    constexpr int    kFermiHueSteps   = 96;
 
-    // Combined linear sRGB -> BT.2100 LMS (normalized so D65 WHITE_XYZ -> [1, 1, 1])
+    // Combined linear sRGB -> BT.2100 LMS (normalized so CIE 1931 D65 white -> [1, 1, 1]; 1:1 with webgpucode)
     constexpr double kSrgbToLms2100[3][3] = {
-        {  0.295863631569,  0.623290968109,  0.081123891884 },
-        {  0.156180486027,  0.727257580327,  0.116411635313 },
-        {  0.035107934730,  0.156586563073,  0.808288905883 },
+        {  2.958708107e-01,  6.233060956e-01,  8.112585545e-02 },
+        {  1.561870128e-01,  7.272880077e-01,  1.164164990e-01 },
+        {  3.510694206e-02,  1.565821320e-01,  8.082660437e-01 },
     };
     constexpr double kLms2100ToSrgb[3][3] = {
-        {  6.171106375462, -5.320535046313,  0.146912840459 },
-        { -1.323394108762,  2.560021283638, -0.235877768553 },
-        { -0.011665463540, -0.264845818747,  1.276495910262 },
+        {  6.170956612e+00, -5.320312500e+00,  1.469169855e-01 },
+        { -1.323361993e+00,  2.559914112e+00, -2.358844429e-01 },
+        { -1.166518312e-02, -2.648347318e-01,  1.276532054e+00 },
     };
 
-    // BT.2124 scaled ITP matrix (I, T_s = 0.5*Ct, P_s = Cp) and inverse
+    // BT.2124 scaled ITP matrix (I, T_s = 0.5*Ct, P_s = Cp) and inverse (1:1 with webgpucode)
     constexpr double kLmspToItp[3][3] = {
         { 0.500000000000,  0.500000000000,  0.000000000000 },
         { 0.806884765625, -1.6617431640625, 0.8548583984375 },
         { 4.378173828125, -4.245605468750, -0.132568359375 },
     };
     constexpr double kItpToLmsp[3][3] = {
-        { 1.000000000000,  0.017218074076,  0.111029625003 },
-        { 1.000000000000, -0.017218074076, -0.111029625003 },
-        { 1.000000000000,  1.120062671421, -0.320627174987 },
+        { 1.000000000000,  1.721807383e-02,  1.110296249e-01 },
+        { 1.000000000000, -1.721807383e-02, -1.110296249e-01 },
+        { 1.000000000000,  1.120062709e+00, -3.206271827e-01 },
     };
+
+    struct FermiParamsD { double alpha_c, alpha_h, k_i, beta, shear, gamma_i, inv_ac, inv_beta; };
+
+    inline double FermiClamp(double x, double lo, double hi) { return (x < lo) ? lo : ((x > hi) ? hi : x); }
+    inline double FermiMin3(double a, double b, double c) { return (a < b) ? ((a < c) ? a : c) : ((b < c) ? b : c); }
+    inline double FermiMax3(double a, double b, double c) { return (a > b) ? ((a > c) ? a : c) : ((b > c) ? b : c); }
+    inline double FermiWrap01(double x) { x = fmod(x, 1.0); return (x < 0.0) ? (x + 1.0) : x; }
+    inline double FermiTauToI(double tau, const FermiParamsD& p) { return FermiClamp(tau / (kFermiKItp * p.k_i), 0.0, 1.0); }
+
+    inline void FermiMat3(const double m[3][3], double x, double y, double z, double& ox, double& oy, double& oz)
+    {
+        ox = m[0][0] * x + m[0][1] * y + m[0][2] * z;
+        oy = m[1][0] * x + m[1][1] * y + m[1][2] * z;
+        oz = m[2][0] * x + m[2][1] * y + m[2][2] * z;
+    }
+
+    inline FermiParamsD FermiForSurround(double sr)
+    {
+        const double s = FermiClamp(sr, 0.0, 1.0);
+        const double ac = kFermiSr0AlphaC + s * (kFermiSr1AlphaC - kFermiSr0AlphaC);
+        const double ah = kFermiSr0AlphaH + s * (kFermiSr1AlphaH - kFermiSr0AlphaH);
+        const double ki = 1.0 + s * (kFermiSr1Ki - 1.0);
+        const double beta = 1.0 + s * (kFermiSr1Beta - 1.0);
+        return { ac, ah, ki, beta, s * kFermiSr1Shear, s * kFermiSr1GammaI, 1.0 / ac, 1.0 / beta };
+    }
+
+    inline double FermiHuntScale(const FermiParamsD& p, double i_val, double sign = 1.0)
+    {
+        return (p.gamma_i == 0.0) ? 1.0 : pow((i_val > 0.05 ? i_val : 0.05) / 0.45, sign * p.gamma_i);
+    }
 
     inline double FermiSrgbToLinear(double c)
     {
-        if (c <= 0.0)
-            return 0.0;
-        if (c >= 1.0)
-            return 1.0;
-        if (c <= 0.04045)
-            return c / 12.92;
-        return pow((c + 0.055) / 1.055, 2.4);
+        if (c <= 0.0) return 0.0;
+        if (c >= 1.0) return 1.0;
+        return (c <= 0.04045) ? (c / 12.92) : pow((c + 0.055) / 1.055, 2.4);
     }
 
     inline double FermiLinearToSrgb(double c)
     {
-        if (c <= 0.0)
-            return 0.0;
-        if (c >= 1.0)
-            return 1.0;
-        if (c <= 0.0031308)
-            return 12.92 * c;
-        return 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+        if (c <= 0.0) return 0.0;
+        if (c >= 1.0) return 1.0;
+        return (c <= 0.0031308) ? (12.92 * c) : (1.055 * pow(c, 1.0 / 2.4) - 0.055);
     }
 
     inline double FermiPqFwdNits(double L_nits)
     {
         const double y = (L_nits > 0.0) ? (L_nits / 10000.0) : 0.0;
-        const double ym = pow(y, kFermiPqM1);
+        const double ym = (y > 0.0) ? pow(y, kFermiPqM1) : 0.0;
         return pow((kFermiPqC1 + kFermiPqC2 * ym) / (1.0 + kFermiPqC3 * ym), kFermiPqM2);
     }
 
     inline double FermiPqInvNits(double v)
     {
-        if (v <= 0.0)
-            return 0.0;
-        if (v >= 1.0)
-            return 10000.0;
-        const double vm = pow(v, 1.0 / kFermiPqM2);
-        const double num = (vm > kFermiPqC1) ? (vm - kFermiPqC1) : 0.0;
-        const double den = kFermiPqC2 - kFermiPqC3 * vm;
-        return 10000.0 * pow(num / ((den > 1e-12) ? den : 1e-12), 1.0 / kFermiPqM1);
+        // Cancellation-free SMPTE ST 2084 inverse: u = v^(1/m2) - 1 = expm1(log(v)/m2); 1 - c1 = c2 - c3 = 21/128
+        if (v <= 0.0) return 0.0;
+        if (v >= 1.0) return 10000.0;
+        const double u = expm1(kFermiPqInvM2 * log(v));
+        const double num = (0.1640625 + u > 0.0) ? (0.1640625 + u) : 0.0;
+        const double den = (0.1640625 - kFermiPqC3 * u > 1e-12) ? (0.1640625 - kFermiPqC3 * u) : 1e-12;
+        return (num > 0.0) ? (10000.0 * pow(num / den, kFermiPqInvM1)) : 0.0;
     }
 
-    inline void FermiToLinearSrgbNits(double tau, double r, double theta, double& out_r, double& out_g, double& out_b)
+    inline void LinearSrgbNitsToItp(double r_nits, double g_nits, double b_nits, double& out_i, double& out_ts, double& out_ps)
     {
-        double I = tau / kFermiKItp;
-        if (I < 0.0) I = 0.0;
-        if (I > 1.0) I = 1.0;
-        const double r_pos = (r > 0.0) ? r : 0.0;
-        const double C = (sinh(kFermiAlphaC * r_pos) / kFermiAlphaC) / kFermiKItp;
-        const double u1 = C * cos(theta);
-        const double u2 = C * sin(theta);
-
-        const double lp = kItpToLmsp[0][0] * I + kItpToLmsp[0][1] * u1 + kItpToLmsp[0][2] * u2;
-        const double mp = kItpToLmsp[1][0] * I + kItpToLmsp[1][1] * u1 + kItpToLmsp[1][2] * u2;
-        const double sp = kItpToLmsp[2][0] * I + kItpToLmsp[2][1] * u1 + kItpToLmsp[2][2] * u2;
-
-        const double ql = FermiPqInvNits(lp);
-        const double qm = FermiPqInvNits(mp);
-        const double qs = FermiPqInvNits(sp);
-
-        out_r = kLms2100ToSrgb[0][0] * ql + kLms2100ToSrgb[0][1] * qm + kLms2100ToSrgb[0][2] * qs;
-        out_g = kLms2100ToSrgb[1][0] * ql + kLms2100ToSrgb[1][1] * qm + kLms2100ToSrgb[1][2] * qs;
-        out_b = kLms2100ToSrgb[2][0] * ql + kLms2100ToSrgb[2][1] * qm + kLms2100ToSrgb[2][2] * qs;
+        double ql, qm, qs;
+        FermiMat3(kSrgbToLms2100, r_nits, g_nits, b_nits, ql, qm, qs);
+        FermiMat3(kLmspToItp, FermiPqFwdNits(ql > 0.0 ? ql : 0.0), FermiPqFwdNits(qm > 0.0 ? qm : 0.0), FermiPqFwdNits(qs > 0.0 ? qs : 0.0), out_i, out_ts, out_ps);
     }
 
-    inline void LinearSrgbNitsToFermi(double r_nits, double g_nits, double b_nits, double& out_tau, double& out_r, double& out_theta)
+    inline void ItpToFermi(double i_val, double ts, double ps, const FermiParamsD& p, double& out_tau, double& out_r, double& out_theta)
     {
-        double ql = kSrgbToLms2100[0][0] * r_nits + kSrgbToLms2100[0][1] * g_nits + kSrgbToLms2100[0][2] * b_nits;
-        double qm = kSrgbToLms2100[1][0] * r_nits + kSrgbToLms2100[1][1] * g_nits + kSrgbToLms2100[1][2] * b_nits;
-        double qs = kSrgbToLms2100[2][0] * r_nits + kSrgbToLms2100[2][1] * g_nits + kSrgbToLms2100[2][2] * b_nits;
-        if (qm < 0.0) qm = 0.0;
-        if (qs < 0.0) qs = 0.0;
-
-        const double lp = FermiPqFwdNits(ql);
-        const double mp = FermiPqFwdNits(qm);
-        const double sp = FermiPqFwdNits(qs);
-
-        const double u0 = kLmspToItp[0][0] * lp + kLmspToItp[0][1] * mp + kLmspToItp[0][2] * sp;
-        const double u1 = kLmspToItp[1][0] * lp + kLmspToItp[1][1] * mp + kLmspToItp[1][2] * sp;
-        const double u2 = kLmspToItp[2][0] * lp + kLmspToItp[2][1] * mp + kLmspToItp[2][2] * sp;
-
-        out_tau = kFermiKItp * u0;
-        const double kC = kFermiKItp * hypot(u1, u2);
-        out_r = asinh(kFermiAlphaC * kC) / kFermiAlphaC;
-        double th = atan2(u2, u1);
-        if (th < 0.0)
-            th += kFermiTwoPi;
-        out_theta = th;
+        out_tau = (kFermiKItp * p.k_i) * i_val;
+        const double tp = p.beta * ts + p.shear * ps;
+        const double s = kFermiKItp * hypot(tp, ps);
+        out_r = (FermiHuntScale(p, i_val) * p.inv_ac) * asinh(p.alpha_c * s);
+        const double th = atan2(ps, tp);
+        out_theta = (th < 0.0) ? (th + kFermiTwoPi) : th;
     }
 
-    inline bool FermiContainsSrgbNits(double r, double g, double b, double tol = 1e-6)
+    inline bool ItpToLinearSrgbNits(double i_val, double ts, double ps, double& out_r, double& out_g, double& out_b)
     {
-        const double mn = (r < g ? (r < b ? r : b) : (g < b ? g : b));
-        const double mx = (r > g ? (r > b ? r : b) : (g > b ? g : b));
-        return (mn >= -tol) && (mx <= kFermiYPeak + tol);
+        double lp, mp, sp;
+        FermiMat3(kItpToLmsp, i_val, ts, ps, lp, mp, sp);
+        const bool lmsp_ok = (FermiMin3(lp, mp, sp) >= 0.0) && (FermiMax3(lp, mp, sp) <= 1.0);
+        FermiMat3(kLms2100ToSrgb, FermiPqInvNits(lp), FermiPqInvNits(mp), FermiPqInvNits(sp), out_r, out_g, out_b);
+        return lmsp_ok;
     }
 
-    inline double FermiShootExact(double tau, double theta, int n_bisect = 24, double r_lo = 0.0, double r_hi = 340.0, double tol = 1e-6)
+    inline bool FermiToLinearSrgbNits(double tau, double r, double theta, const FermiParamsD& p, double& out_r, double& out_g, double& out_b)
     {
-        double lo = r_lo;
-        double hi = r_hi;
+        const double i_val = FermiTauToI(tau, p);
+        const double c = (sinh(p.alpha_c * (r > 0.0 ? r : 0.0) * FermiHuntScale(p, i_val, -1.0)) * p.inv_ac) * kFermiInvKItp;
+        const double tp = c * cos(theta), pp = c * sin(theta);
+        return ItpToLinearSrgbNits(i_val, (tp - p.shear * pp) * p.inv_beta, pp, out_r, out_g, out_b);
+    }
+
+    inline void LinearSrgbNitsToFermi(double r_nits, double g_nits, double b_nits, const FermiParamsD& p, double& out_tau, double& out_r, double& out_theta)
+    {
+        double i_val, ts, ps;
+        LinearSrgbNitsToItp(r_nits, g_nits, b_nits, i_val, ts, ps);
+        ItpToFermi(i_val, ts, ps, p, out_tau, out_r, out_theta);
+    }
+
+    inline bool FermiContainsSrgbNits(double r, double g, double b, double tol)
+    {
+        return (FermiMin3(r, g, b) >= -tol) && (FermiMax3(r, g, b) <= kFermiYPeak + tol);
+    }
+
+    inline double FermiTol(double mx, double frac)
+    {
+        const double t = frac * mx;
+        return (t > 1e-6) ? t : 1e-6;
+    }
+
+    // 1:1 with webgpucode::shoot_rmax_exact_sdr (strict 0.001% physical bounds + conditional 0.2% concave blue-cusp bridge)
+    inline double FermiShootRMaxExactSdr(double tau, double theta, const FermiParamsD& p)
+    {
+        const double i_val = FermiTauToI(tau, p);
+        const double inv_si = FermiHuntScale(p, i_val, -1.0);
+        const double cth = cos(theta), sth = sin(theta);
+        const double y_sl = FermiPqInvNits(i_val);
         double r0, g0, b0;
-        FermiToLinearSrgbNits(tau, lo, theta, r0, g0, b0);
-        if (!FermiContainsSrgbNits(r0, g0, b0, tol))
-            return lo;
-        if (r_lo == 0.0 && tau > 1e-6)
+        FermiMat3(kLms2100ToSrgb, y_sl, y_sl, y_sl, r0, g0, b0);
+        if (!FermiContainsSrgbNits(r0, g0, b0, FermiTol(FermiMax3(r0, g0, b0), 0.002)))
+            return 0.0;
+
+        auto eval_rgb = [&](double r, double& er, double& eg, double& eb) -> bool
         {
-            constexpr int kScan = 32;
-            const double step = r_hi / static_cast<double>(kScan);
-            double best_lo = 0.0;
-            for (int i = 1; i <= kScan; ++i)
+            const double c = (sinh(p.alpha_c * r * inv_si) * p.inv_ac) * kFermiInvKItp;
+            const double tp = c * cth, pp = c * sth;
+            if (!ItpToLinearSrgbNits(i_val, (tp - p.shear * pp) * p.inv_beta, pp, er, eg, eb))
             {
-                const double rt = step * static_cast<double>(i);
-                double rs, gs, bs;
-                FermiToLinearSrgbNits(tau, rt, theta, rs, gs, bs);
-                if (FermiContainsSrgbNits(rs, gs, bs, tol))
-                    best_lo = rt;
+                er = eg = eb = 0.0;
+                return false;
             }
-            lo = best_lo;
-            hi = (best_lo + step < r_hi) ? (best_lo + step) : r_hi;
+            return true;
+        };
+        auto is_strict = [](double er, double eg, double eb) -> bool
+        {
+            return FermiContainsSrgbNits(er, eg, eb, FermiTol(FermiMax3(er, eg, eb), 1e-5));
+        };
+        auto is_bridge = [](double er, double eg, double eb) -> bool
+        {
+            const double mn = FermiMin3(er, eg, eb), mx = FermiMax3(er, eg, eb);
+            const double ts = FermiTol(mx, 1e-5), tb = FermiTol(mx, 0.002);
+            return (mn >= -tb) && (mx <= kFermiYPeak + ts) && ((mx - mn) <= kFermiYPeak + 2.0 * ts);
+        };
+
+        constexpr double r_hi = 420.0, step = r_hi * (1.0 / 32.0);
+        double lo = 0.0, hi = r_hi, best_b = 0.0;
+        if (tau > 1e-4)
+        {
+            double best_s = 0.0;
+            for (int k = 1; k <= 32; ++k)
+            {
+                const double rt = static_cast<double>(k) * step;
+                double er, eg, eb;
+                if (!eval_rgb(rt, er, eg, eb))
+                    continue;
+                if (is_strict(er, eg, eb)) best_s = rt;
+                if (is_bridge(er, eg, eb)) best_b = rt;
+            }
+            lo = best_s;
+            hi = (best_s + step < r_hi) ? (best_s + step) : r_hi;
         }
-        for (int i = 0; i < n_bisect; ++i)
+        for (int st = 0; st < 26; ++st)
         {
             const double mid = 0.5 * (lo + hi);
-            double rm, gm, bm;
-            FermiToLinearSrgbNits(tau, mid, theta, rm, gm, bm);
-            if (FermiContainsSrgbNits(rm, gm, bm, tol))
-                lo = mid;
-            else
-                hi = mid;
+            double er, eg, eb;
+            if (eval_rgb(mid, er, eg, eb) && is_strict(er, eg, eb)) lo = mid; else hi = mid;
+        }
+
+        double rl, gl, bl;
+        eval_rgb(lo, rl, gl, bl);
+        const double mn_lo = FermiMin3(rl, gl, bl), mx_lo = FermiMax3(rl, gl, bl);
+        if ((best_b > lo) || ((mx_lo < kFermiYPeak - 0.5) && ((mx_lo - mn_lo) < kFermiYPeak - 0.5)))
+        {
+            double lob = (best_b > lo) ? best_b : lo;
+            double hib = (best_b + step < r_hi) ? (best_b + step) : r_hi;
+            for (int st = 0; st < 22; ++st)
+            {
+                const double mid = 0.5 * (lob + hib);
+                double er, eg, eb;
+                if (eval_rgb(mid, er, eg, eb) && is_bridge(er, eg, eb)) lob = mid; else hib = mid;
+            }
+            double rt_r, rt_g, rt_b;
+            if (eval_rgb(lob, rt_r, rt_g, rt_b) && FermiContainsSrgbNits(rt_r, rt_g, rt_b, FermiTol(FermiMax3(rt_r, rt_g, rt_b), 1e-4)))
+                lo = lob;
         }
         return lo;
     }
 
+    inline double FermiChartQD(const FermiParamsD& p, double w, double& qh, double& qc)
+    {
+        qh = sqrt(1.0 + (p.alpha_h * p.alpha_h) * w);
+        qc = sqrt(1.0 + (p.alpha_c * p.alpha_c) * w);
+        return ((p.alpha_c * p.alpha_h * w) / (p.alpha_c + p.alpha_h)) * ((p.alpha_h / (1.0 + qh)) + (p.alpha_c / (1.0 + qc)));
+    }
+
+    // Closed-form 2-D curved chart projections (Lean Theorems 7a, 7b, 12c; 1:1 with webgpucode)
+    inline double FermiChartRhoD(const FermiParamsD& p, double s_i, double s, int proj_mode)
+    {
+        if (s <= 1e-12) return 0.0;
+        if (proj_mode == ImGui::ImGuiFermiProjMode_Fermi)
+            return (s_i * p.inv_ac) * asinh(p.alpha_c * s);
+        double qh, qc;
+        const double d = FermiChartQD(p, s * s, qh, qc);
+        if (proj_mode == ImGui::ImGuiFermiProjMode_EqualArea)
+        {
+            const double inner = (2.0 / (p.alpha_c * p.alpha_h)) * log1p(d);
+            return s_i * sqrt(inner > 0.0 ? inner : 0.0);
+        }
+        return s_i * (2.0 * s / (qh + qc)) * exp((p.alpha_h * p.inv_ac) * log1p(d));
+    }
+
+    inline double FermiInvChartRhoD(const FermiParamsD& p, double s_i, double rho, int proj_mode)
+    {
+        if (rho <= 1e-12) return 0.0;
+        const double rn = rho / (s_i > 1e-6 ? s_i : 1e-6);
+        if (proj_mode == ImGui::ImGuiFermiProjMode_Fermi)
+            return sinh(p.alpha_c * rn) * p.inv_ac;
+        const double ab = p.alpha_c * p.alpha_h, inv_sum = 1.0 / (p.alpha_c + p.alpha_h);
+        if (proj_mode == ImGui::ImGuiFermiProjMode_EqualArea)
+        {
+            const double y = rn * rn, t = 0.5 * ab * y;
+            if (t > 12.0) return 1e5;
+            const double u = expm1(t), sc = (p.alpha_c + p.alpha_h) / (2.0 * ab), two_inv_ab = 2.0 / ab;
+            double w = two_inv_ab * u + (sc * u) * (sc * u);
+            for (int i = 0; i < 3; ++i)
+            {
+                double qh, qc;
+                const double d = FermiChartQD(p, w, qh, qc);
+                w = w + (y - two_inv_ab * log1p(d)) * (qh * qc);
+                if (w < 0.0) w = 0.0;
+            }
+            return sqrt(w);
+        }
+        // Conformal: 3-step Newton in u = ln(s), dh/du = q_H / q_C
+        const double l_tgt = log(rn), ratio = p.alpha_h * p.inv_ac;
+        const double l_asymp = (p.alpha_c / p.alpha_h) * (l_tgt - log(2.0 * inv_sum)) - log(2.0 * ab * inv_sum);
+        const double s_asymp = exp(l_asymp < 11.5 ? l_asymp : 11.5);
+        double s = (rn > s_asymp) ? rn : s_asymp;
+        if (s > 1e5) return 1e5;
+        for (int i = 0; i < 3; ++i)
+        {
+            double qh, qc;
+            const double d = FermiChartQD(p, s * s, qh, qc);
+            const double hs = log((2.0 * s) / (qh + qc)) + ratio * log1p(d);
+            s *= exp(FermiClamp((l_tgt - hs) * (qc / qh), -6.0, 6.0));
+        }
+        return s;
+    }
+
+    inline double FermiConformalMagD(const FermiParamsD& p, double s)
+    {
+        if (s <= 1e-12) return 1.0;
+        double qh, qc;
+        const double d = FermiChartQD(p, s * s, qh, qc);
+        return (2.0 * qh / (qh + qc)) * exp((p.alpha_h * p.inv_ac) * log1p(d));
+    }
+
+    inline double FermiSliceCurvatureKD(const FermiParamsD& p, double s)
+    {
+        const double ac2 = p.alpha_c * p.alpha_c, ah2 = p.alpha_h * p.alpha_h, den = 1.0 + ah2 * s * s;
+        return (2.0 * ah2 * ac2 * s * s - (ac2 - 3.0 * ah2)) / (den * den);
+    }
+
+    inline double FermiHueBarArcElementD(const FermiParamsD& p, double d_tau, double d_r, double d_theta, double r_mid, double s_i)
+    {
+        const double si = (s_i > 1e-6) ? s_i : 1e-6;
+        const double sh = sinh(p.alpha_c * (r_mid > 0.0 ? r_mid : 0.0) / si) * p.inv_ac;
+        const double ang = (si * sh / sqrt(1.0 + (p.alpha_h * p.alpha_h) * (sh * sh))) * d_theta;
+        return sqrt(d_tau * d_tau + d_r * d_r + ang * ang);
+    }
+
+    // Exact 6-segment midpoint Riemannian arc length in BT.2124 ITP coordinates (1:1 with webgpucode::pair_distance_u)
+    inline double FermiPairDistanceUD(const FermiParamsD& p, const double u1[3], const double u2[3], bool use_dr)
+    {
+        const double w1[3] = { u1[0], p.beta * u1[1] + p.shear * u1[2], u1[2] };
+        const double dw[3] = { u2[0] - w1[0], (p.beta * u2[1] + p.shear * u2[2]) - w1[1], u2[2] - w1[2] };
+        constexpr double inv_n = 1.0 / 6.0;
+        const double d_i = dw[0] * inv_n * p.k_i, d_t = dw[1] * inv_n, d_p = dw[2] * inv_n;
+        const double ac2 = p.alpha_c * p.alpha_c, ah2 = p.alpha_h * p.alpha_h;
+        const double dt2_dp2 = d_t * d_t + d_p * d_p, k2_di2 = kFermiK2Itp * (d_i * d_i);
+        double acc = 0.0;
+        for (int i = 0; i < 6; ++i)
+        {
+            const double t = (static_cast<double>(i) + 0.5) * inv_n;
+            const double im = w1[0] + t * dw[0], tm = w1[1] + t * dw[1], pm = w1[2] + t * dw[2];
+            const double s_i = FermiHuntScale(p, im), s_i2 = s_i * s_i;
+            const double kc2 = kFermiK2Itp * (tm * tm + pm * pm);
+            const double den_c = 1.0 + ac2 * kc2, den_h = 1.0 + ah2 * kc2;
+            const double w_iso = (kFermiK2Itp * s_i2) / den_h;
+            const double w_aniso = (kFermiK2Itp * kFermiK2Itp * s_i2) * (ah2 - ac2) / (den_c * den_h);
+            const double dot_tp = tm * d_t + pm * d_p;
+            const double ds2 = k2_di2 + w_iso * dt2_dp2 + w_aniso * (dot_tp * dot_tp);
+            acc += sqrt(ds2 > 0.0 ? ds2 : 0.0);
+        }
+        return use_dr ? (log1p(kFermiLamDr * acc) * kFermiInvLamDr) : acc;
+    }
+
     struct FermiBoundaryAtlas
     {
-        static constexpr int kNTau = 80;
-        static constexpr int kNTheta = 180;
-        double tau_max;
-        double global_r_max;
-        double tau_grid[kNTau];
-        float  rmax_table[kNTau][kNTheta + 1];
+        static constexpr int kNTau = 96;
+        static constexpr int kNTheta = 192;
+        FermiParamsD params;
+        double tau_max, global_r_max, global_rho_conf_max, global_rho_area_max, h_red_offset;
+        float  rmax_table[kNTau][kNTheta];
         float  cusp_v_table[kNTheta + 1];
-        double h_red_offset;            // Fermi H in [0,1) of pure Red (1,0,0) so Red sits at bar y=0
-        double arc_s_table[kNTheta + 1];// Cumulative normalized Riemannian arc length s(u_rot) in [0,1]
-        ImVec4 hue_bar_rgb[kFermiHueSteps + 1]; // Precomputed 96-step uniform-JND cusp RGB table (zero per-frame cost)
-        FermiBoundaryAtlas()
+        double arc_s_table[kNTheta + 1];
+        ImVec4 hue_bar_rgb[kFermiHueSteps + 1];
+
+        explicit FermiBoundaryAtlas(double sr)
         {
-            tau_max = kFermiKItp * FermiPqFwdNits(kFermiYPeak);
-            for (int it = 0; it < kNTau; ++it)
-            {
-                const double u_lin = static_cast<double>(it) / static_cast<double>(kNTau - 1);
-                tau_grid[it] = tau_max * (1.0 - pow(1.0 - u_lin, 1.25));
-            }
-            tau_grid[0] = 0.0;
-            tau_grid[kNTau - 1] = tau_max;
+            params = FermiForSurround(sr);
+            tau_max = kFermiKItp * params.k_i * FermiPqFwdNits(kFermiYPeak);
+            global_r_max = global_rho_conf_max = global_rho_area_max = 1.0;
 
             for (int it = 0; it < kNTau; ++it)
             {
-                const double tau = tau_grid[it];
+                const double tau = (static_cast<double>(it) / static_cast<double>(kNTau - 1)) * tau_max;
+                const double s_i = FermiHuntScale(params, FermiTauToI(tau, params));
+                const double inv_si = (s_i > 1e-6) ? (1.0 / s_i) : 1.0;
                 for (int ih = 0; ih < kNTheta; ++ih)
                 {
-                    const double th = (static_cast<double>(ih) / static_cast<double>(kNTheta)) * kFermiTwoPi;
-                    rmax_table[it][ih] = static_cast<float>(FermiShootExact(tau, th, 24, 0.0, 340.0));
+                    const double th = ((static_cast<double>(ih) + 0.5) / static_cast<double>(kNTheta)) * kFermiTwoPi;
+                    const double r = FermiShootRMaxExactSdr(tau, th, params);
+                    rmax_table[it][ih] = static_cast<float>(r);
+                    if (r > global_r_max) global_r_max = r;
+                    if (r > 1e-6)
+                    {
+                        const double s = sinh(params.alpha_c * r * inv_si) * params.inv_ac;
+                        const double rc = FermiChartRhoD(params, s_i, s, ImGui::ImGuiFermiProjMode_Conformal);
+                        const double ra = FermiChartRhoD(params, s_i, s, ImGui::ImGuiFermiProjMode_EqualArea);
+                        if (rc > global_rho_conf_max) global_rho_conf_max = rc;
+                        if (ra > global_rho_area_max) global_rho_area_max = ra;
+                    }
                 }
-                rmax_table[it][kNTheta] = rmax_table[it][0];
             }
-            global_r_max = 1.0;
-            for (int it = 0; it < kNTau; ++it)
-                for (int ih = 0; ih < kNTheta; ++ih)
-                    if (rmax_table[it][ih] > global_r_max)
-                        global_r_max = rmax_table[it][ih];
 
-            // Sub-grid parabolic peak for cusp_v_table (eliminates discrete tau_grid banding)
+            // Sub-grid parabolic peak for cusp_v_table
             double raw_v[kNTheta];
             for (int ih = 0; ih < kNTheta; ++ih)
             {
+                const double th = (static_cast<double>(ih) / static_cast<double>(kNTheta)) * kFermiTwoPi;
                 int best_it = 1;
-                float best_r = -1.0f;
+                double best_r = -1.0;
                 for (int it = 1; it < kNTau - 1; ++it)
                 {
-                    if (rmax_table[it][ih] > best_r)
-                    {
-                        best_r = rmax_table[it][ih];
-                        best_it = it;
-                    }
+                    const double r = r_max_fast((static_cast<double>(it) / static_cast<double>(kNTau - 1)) * tau_max, th);
+                    if (r > best_r) { best_r = r; best_it = it; }
                 }
-                double tau_peak = tau_grid[best_it];
+                double d = 0.0;
                 if (best_it > 1 && best_it < kNTau - 2)
                 {
-                    const double y0 = rmax_table[best_it - 1][ih];
-                    const double y1 = rmax_table[best_it][ih];
-                    const double y2 = rmax_table[best_it + 1][ih];
-                    const double denom = (y0 - 2.0 * y1 + y2);
+                    const double y0 = r_max_fast((static_cast<double>(best_it - 1) / static_cast<double>(kNTau - 1)) * tau_max, th);
+                    const double y1 = r_max_fast((static_cast<double>(best_it) / static_cast<double>(kNTau - 1)) * tau_max, th);
+                    const double y2 = r_max_fast((static_cast<double>(best_it + 1) / static_cast<double>(kNTau - 1)) * tau_max, th);
+                    const double denom = y0 - 2.0 * y1 + y2;
                     if (fabs(denom) > 1e-9)
-                    {
-                        double d = 0.5 * (y0 - y2) / denom;
-                        if (d < -0.5) d = -0.5;
-                        if (d > 0.5) d = 0.5;
-                        const double t_lo = tau_grid[best_it - 1];
-                        const double t_hi = tau_grid[best_it + 1];
-                        tau_peak = tau_grid[best_it] + d * 0.5 * (t_hi - t_lo);
-                    }
+                        d = FermiClamp(0.5 * (y0 - y2) / denom, -0.5, 0.5);
                 }
-                raw_v[ih] = tau_peak / tau_max;
+                raw_v[ih] = (static_cast<double>(best_it) + d) / static_cast<double>(kNTau - 1);
             }
-            // 1-pass periodic [0.25, 0.5, 0.25] smooth on cusp_v_table
             for (int ih = 0; ih < kNTheta; ++ih)
-            {
-                const int im = (ih + kNTheta - 1) % kNTheta;
-                const int ip = (ih + 1) % kNTheta;
-                cusp_v_table[ih] = static_cast<float>(0.25 * raw_v[im] + 0.5 * raw_v[ih] + 0.25 * raw_v[ip]);
-            }
+                cusp_v_table[ih] = static_cast<float>(0.25 * raw_v[(ih + kNTheta - 1) % kNTheta] + 0.5 * raw_v[ih] + 0.25 * raw_v[(ih + 1) % kNTheta]);
             cusp_v_table[kNTheta] = cusp_v_table[0];
 
-            // Compute exact Fermi H of pure sRGB Red (255, 0, 0) so Red sits at bar y=0
             double tau_r, rad_r, th_r;
-            LinearSrgbNitsToFermi(kFermiYPeak, 0.0, 0.0, tau_r, rad_r, th_r);
+            LinearSrgbNitsToFermi(kFermiYPeak, 0.0, 0.0, params, tau_r, rad_r, th_r);
             h_red_offset = th_r / kFermiTwoPi;
 
-            // Cumulative Riemannian JND arc length along the cusp ridge starting at h_red_offset:
-            // ds = sqrt(d_tau^2 + d_r^2 + G(r) * d_theta^2), where sqrt(G(r)) = s / sqrt(1 + (alpha_H * s)^2)
-            constexpr double kAlphaH = 0.0038;
+            // Cumulative Riemannian JND arc length along the cusp ridge starting at h_red_offset
             const double dth = kFermiTwoPi / static_cast<double>(kNTheta);
             arc_s_table[0] = 0.0;
             for (int i = 0; i < kNTheta; ++i)
@@ -3235,241 +3400,260 @@ namespace
                 const double t1 = static_cast<double>(cusp_v_fast(h1)) * tau_max;
                 const double r0 = r_max_fast(t0, h0 * kFermiTwoPi);
                 const double r1 = r_max_fast(t1, h1 * kFermiTwoPi);
-                const double rm = 0.5 * (r0 + r1);
-                const double sh = sinh(kFermiAlphaC * rm) / kFermiAlphaC;
-                const double sqrt_G = sh / sqrt(1.0 + (kAlphaH * sh) * (kAlphaH * sh));
-                const double dt = t1 - t0;
-                const double dr = r1 - r0;
-                const double ds = sqrt(dt * dt + dr * dr + (sqrt_G * dth) * (sqrt_G * dth));
-                arc_s_table[i + 1] = arc_s_table[i] + ds;
+                const double s_i = FermiHuntScale(params, FermiTauToI(0.5 * (t0 + t1), params));
+                arc_s_table[i + 1] = arc_s_table[i] + FermiHueBarArcElementD(params, t1 - t0, r1 - r0, dth, 0.5 * (r0 + r1), s_i);
             }
             const double total_s = (arc_s_table[kNTheta] > 1e-12) ? arc_s_table[kNTheta] : 1.0;
-            for (int i = 0; i <= kNTheta; ++i)
-                arc_s_table[i] /= total_s;
+            for (int i = 0; i <= kNTheta; ++i) arc_s_table[i] /= total_s;
             arc_s_table[kNTheta] = 1.0;
 
-            // Precompute 96-step uniform-JND cusp RGB table once per (gamut, y_peak)
             for (int i = 0; i <= kFermiHueSteps; ++i)
             {
-                const double bar_y = static_cast<double>(i) / static_cast<double>(kFermiHueSteps);
-                const double hi = static_cast<double>(hue_bar_to_h(bar_y));
-                const double vc = static_cast<double>(cusp_v_fast(hi));
-                const double tau = vc * tau_max;
-                const double th = hi * kFermiTwoPi;
-                const double tol = (tau > 100.0) ? 0.25 : 1e-6;
-                const double rm = FermiShootExact(tau, th, 24, 0.0, 340.0, tol);
+                const double hi = static_cast<double>(hue_bar_to_h(static_cast<double>(i) / static_cast<double>(kFermiHueSteps)));
+                const double tau = static_cast<double>(cusp_v_fast(hi)) * tau_max, th = hi * kFermiTwoPi;
                 double rn, gn, bn;
-                FermiToLinearSrgbNits(tau, rm, th, rn, gn, bn);
-                hue_bar_rgb[i] = ImVec4(
-                    static_cast<float>(FermiLinearToSrgb(rn / kFermiYPeak)),
-                    static_cast<float>(FermiLinearToSrgb(gn / kFermiYPeak)),
-                    static_cast<float>(FermiLinearToSrgb(bn / kFermiYPeak)),
-                    1.0f);
+                FermiToLinearSrgbNits(tau, FermiShootRMaxExactSdr(tau, th, params), th, params, rn, gn, bn);
+                hue_bar_rgb[i] = ImVec4(static_cast<float>(FermiLinearToSrgb(rn / kFermiYPeak)),
+                                        static_cast<float>(FermiLinearToSrgb(gn / kFermiYPeak)),
+                                        static_cast<float>(FermiLinearToSrgb(bn / kFermiYPeak)), 1.0f);
             }
+        }
+
+        template<typename T>
+        static float sample_periodic_1d(const T* tbl, double u)
+        {
+            const double f = FermiWrap01(u) * static_cast<double>(kNTheta);
+            const int i = (static_cast<int>(f) < 0) ? 0 : ((static_cast<int>(f) >= kNTheta) ? (kNTheta - 1) : static_cast<int>(f));
+            const double w = f - static_cast<double>(i);
+            return static_cast<float>((1.0 - w) * static_cast<double>(tbl[i]) + w * static_cast<double>(tbl[i + 1]));
         }
 
         float hue_bar_to_h(double bar_y) const
         {
-            double y = fmod(bar_y, 1.0);
-            if (y < 0.0) y += 1.0;
+            const double y = FermiWrap01(bar_y);
             int lo = 0, hi = kNTheta;
-            while (lo + 1 < hi)
-            {
-                const int mid = (lo + hi) >> 1;
-                if (arc_s_table[mid] <= y) lo = mid;
-                else hi = mid;
-            }
-            const double s0 = arc_s_table[lo];
-            const double s1 = arc_s_table[lo + 1];
+            while (lo + 1 < hi) { const int mid = (lo + hi) >> 1; if (arc_s_table[mid] <= y) lo = mid; else hi = mid; }
+            const double s0 = arc_s_table[lo], s1 = arc_s_table[lo + 1];
             const double w = (s1 > s0) ? ((y - s0) / (s1 - s0)) : 0.0;
-            const double u_rot = (static_cast<double>(lo) + w) / static_cast<double>(kNTheta);
-            double h = fmod(h_red_offset + u_rot, 1.0);
-            if (h < 0.0) h += 1.0;
-            return static_cast<float>(h);
+            return static_cast<float>(FermiWrap01(h_red_offset + (static_cast<double>(lo) + w) / static_cast<double>(kNTheta)));
         }
 
-        float h_to_hue_bar(double h) const
-        {
-            double u_rot = fmod(h - h_red_offset, 1.0);
-            if (u_rot < 0.0) u_rot += 1.0;
-            const double f = u_rot * static_cast<double>(kNTheta);
-            int i = static_cast<int>(f);
-            if (i < 0) i = 0;
-            if (i >= kNTheta) i = kNTheta - 1;
-            const double w = f - static_cast<double>(i);
-            return static_cast<float>((1.0 - w) * arc_s_table[i] + w * arc_s_table[i + 1]);
-        }
-        float cusp_v_fast(double h) const
-        {
-            double hn = fmod(h, 1.0);
-            if (hn < 0.0)
-                hn += 1.0;
-            const double fh = hn * static_cast<double>(kNTheta);
-            int ih = static_cast<int>(fh);
-            if (ih < 0) ih = 0;
-            if (ih >= kNTheta) ih = kNTheta - 1;
-            const double wh = fh - static_cast<double>(ih);
-            return static_cast<float>((1.0 - wh) * cusp_v_table[ih] + wh * cusp_v_table[ih + 1]);
-        }
+        float h_to_hue_bar(double h) const { return sample_periodic_1d(arc_s_table, h - h_red_offset); }
+        float cusp_v_fast(double h) const { return sample_periodic_1d(cusp_v_table, h); }
+
         double r_max_fast(double tau, double theta) const
         {
-            if (tau <= 0.0 || tau >= tau_max)
-                return 0.0;
-
-            double th = fmod(theta, kFermiTwoPi);
-            if (th < 0.0)
-                th += kFermiTwoPi;
-
-            int lo = 0;
-            int hi = kNTau - 1;
-            while (lo + 1 < hi)
+            if (tau <= 0.0 || tau >= tau_max) return 0.0;
+            const double hu = FermiWrap01(theta / kFermiTwoPi) * static_cast<double>(kNTheta) - 0.5;
+            const double fv = (tau / tau_max) * static_cast<double>(kNTau - 1);
+            const int x0 = static_cast<int>(floor(hu)), y0 = static_cast<int>(floor(fv));
+            const double wx = hu - static_cast<double>(x0), wy = fv - static_cast<double>(y0);
+            auto at = [&](int x, int y) -> double
             {
-                const int mid = (lo + hi) >> 1;
-                if (tau_grid[mid] <= tau)
-                    lo = mid;
-                else
-                    hi = mid;
-            }
-            const int it = lo;
-            const double t0 = tau_grid[it];
-            const double t1 = tau_grid[it + 1];
-            const double wt = (t1 > t0) ? ((tau - t0) / (t1 - t0)) : 0.0;
-
-            const double fh = th * (static_cast<double>(kNTheta) / kFermiTwoPi);
-            int ih = static_cast<int>(fh);
-            if (ih < 0) ih = 0;
-            if (ih >= kNTheta) ih = kNTheta - 1;
-            const double wh = fh - static_cast<double>(ih);
-
-            const double v00 = rmax_table[it][ih];
-            const double v01 = rmax_table[it][ih + 1];
-            const double v10 = rmax_table[it + 1][ih];
-            const double v11 = rmax_table[it + 1][ih + 1];
-            const double val = (1.0 - wt) * ((1.0 - wh) * v00 + wh * v01) + wt * ((1.0 - wh) * v10 + wh * v11);
+                x = ((x % kNTheta) + kNTheta) % kNTheta;
+                y = (y < 0) ? 0 : ((y >= kNTau) ? (kNTau - 1) : y);
+                return static_cast<double>(rmax_table[y][x]);
+            };
+            const double r0 = at(x0, y0) * (1.0 - wx) + at(x0 + 1, y0) * wx;
+            const double r1 = at(x0, y0 + 1) * (1.0 - wx) + at(x0 + 1, y0 + 1) * wx;
+            const double val = r0 * (1.0 - wy) + r1 * wy;
             return (val > 0.0) ? val : 0.0;
         }
     };
 
-    inline const FermiBoundaryAtlas& GetFermiAtlas()
-    {
-        static const FermiBoundaryAtlas atlas;
-        return atlas;
-    }
+    inline const FermiBoundaryAtlas& GetFermiAtlasSr0() { static const FermiBoundaryAtlas a(0.0); return a; }
+    inline const FermiBoundaryAtlas& GetFermiAtlasSr1() { static const FermiBoundaryAtlas a(1.0); return a; }
+    inline const FermiBoundaryAtlas& GetFermiAtlasForSurround(float sr) { return (sr >= 0.5f) ? GetFermiAtlasSr1() : GetFermiAtlasSr0(); }
 } // namespace
 
-ImGui::Fermi ImGui::ColorConvertLinearSRGBtoFermi(const RGB c)
+ImGui::FermiMetricParams ImGui::ColorFermiMetricParams(float sr)
 {
+    const FermiParamsD p = FermiForSurround(static_cast<double>(sr));
+    return { static_cast<float>(p.alpha_c), static_cast<float>(p.alpha_h), static_cast<float>(p.k_i),
+             static_cast<float>(p.beta), static_cast<float>(p.shear), static_cast<float>(p.gamma_i),
+             static_cast<float>(p.inv_ac), static_cast<float>(p.inv_beta) };
+}
+
+ImGui::Fermi ImGui::ColorConvertLinearSRGBtoFermiEx(const RGB c, float sr)
+{
+    const FermiParamsD p = FermiForSurround(static_cast<double>(sr));
     double tau, r, theta;
-    LinearSrgbNitsToFermi(static_cast<double>(c.r) * kFermiYPeak,
-                          static_cast<double>(c.g) * kFermiYPeak,
-                          static_cast<double>(c.b) * kFermiYPeak,
-                          tau, r, theta);
+    LinearSrgbNitsToFermi(static_cast<double>(c.r) * kFermiYPeak, static_cast<double>(c.g) * kFermiYPeak,
+                          static_cast<double>(c.b) * kFermiYPeak, p, tau, r, theta);
     return { static_cast<float>(tau), static_cast<float>(r), static_cast<float>(theta) };
 }
 
-ImGui::RGB ImGui::ColorConvertFermitoLinearSRGB(const Fermi f)
+ImGui::RGB ImGui::ColorConvertFermitoLinearSRGBEx(const Fermi f, float sr)
 {
+    const FermiParamsD p = FermiForSurround(static_cast<double>(sr));
     double r, g, b;
-    FermiToLinearSrgbNits(static_cast<double>(f.tau), static_cast<double>(f.r), static_cast<double>(f.theta), r, g, b);
+    FermiToLinearSrgbNits(static_cast<double>(f.tau), static_cast<double>(f.r), static_cast<double>(f.theta), p, r, g, b);
     return { static_cast<float>(r / kFermiYPeak), static_cast<float>(g / kFermiYPeak), static_cast<float>(b / kFermiYPeak) };
 }
-float ImGui::ColorFermiRMax(float tau, float theta)
+
+float ImGui::ColorFermiTauMaxEx(float sr)
 {
-    return static_cast<float>(GetFermiAtlas().r_max_fast(static_cast<double>(tau), static_cast<double>(theta)));
-}
-float ImGui::ColorFermiGlobalRMax()
-{
-    return static_cast<float>(GetFermiAtlas().global_r_max);
+    if (sr <= 0.0f || sr >= 1.0f) return static_cast<float>(GetFermiAtlasForSurround(sr).tau_max);
+    const FermiParamsD p = FermiForSurround(static_cast<double>(sr));
+    return static_cast<float>(kFermiKItp * p.k_i * FermiPqFwdNits(kFermiYPeak));
 }
 
-float ImGui::ColorFermiTauMax()
+float ImGui::ColorFermiRMaxEx(float tau, float theta, float sr)
 {
-    return static_cast<float>(GetFermiAtlas().tau_max);
-}
-float ImGui::ColorFermiCuspV(float h)
-{
-    return GetFermiAtlas().cusp_v_fast(static_cast<double>(h));
-}
-float ImGui::ColorFermiHueBarToH(float bar_y)
-{
-    return GetFermiAtlas().hue_bar_to_h(static_cast<double>(bar_y));
+    if (sr <= 0.0f || sr >= 1.0f) return static_cast<float>(GetFermiAtlasForSurround(sr).r_max_fast(static_cast<double>(tau), static_cast<double>(theta)));
+    return ColorFermiShootRMaxExact(tau, theta, sr);
 }
 
-float ImGui::ColorFermiHToHueBar(float h)
+float ImGui::ColorFermiShootRMaxExact(float tau, float theta, float sr)
 {
-    return GetFermiAtlas().h_to_hue_bar(static_cast<double>(h));
+    return static_cast<float>(FermiShootRMaxExactSdr(static_cast<double>(tau), static_cast<double>(theta), FermiForSurround(static_cast<double>(sr))));
 }
 
-const ImVec4* ImGui::ColorFermiHueBarTable(int* out_steps)
+float ImGui::ColorFermiGlobalRMaxEx(float sr) { return static_cast<float>(GetFermiAtlasForSurround(sr).global_r_max); }
+
+float ImGui::ColorFermiGlobalChartRhoMaxEx(float sr, int proj_mode)
 {
-    if (out_steps)
-        *out_steps = kFermiHueSteps;
-    return GetFermiAtlas().hue_bar_rgb;
+    const FermiBoundaryAtlas& at = GetFermiAtlasForSurround(sr);
+    if (proj_mode == ImGuiFermiProjMode_Fermi) return static_cast<float>(at.global_r_max);
+    return static_cast<float>(proj_mode == ImGuiFermiProjMode_EqualArea ? at.global_rho_area_max : at.global_rho_conf_max);
 }
 
-void ImGui::ColorConvertRGBtoFermi(float r, float g, float b, float& out_h, float& out_u, float& out_v)
+float ImGui::ColorFermiCuspVEx(float h, float sr) { return GetFermiAtlasForSurround(sr).cusp_v_fast(static_cast<double>(h)); }
+float ImGui::ColorFermiHueBarToHEx(float bar_y, float sr) { return GetFermiAtlasForSurround(sr).hue_bar_to_h(static_cast<double>(bar_y)); }
+float ImGui::ColorFermiHToHueBarEx(float h, float sr) { return GetFermiAtlasForSurround(sr).h_to_hue_bar(static_cast<double>(h)); }
+
+const ImVec4* ImGui::ColorFermiHueBarTableEx(float sr, int* out_steps)
 {
-    const FermiBoundaryAtlas& at = GetFermiAtlas();
-    const double rn = FermiSrgbToLinear(static_cast<double>(r)) * kFermiYPeak;
-    const double gn = FermiSrgbToLinear(static_cast<double>(g)) * kFermiYPeak;
-    const double bn = FermiSrgbToLinear(static_cast<double>(b)) * kFermiYPeak;
+    if (out_steps) *out_steps = kFermiHueSteps;
+    return GetFermiAtlasForSurround(sr).hue_bar_rgb;
+}
+
+void ImGui::ColorConvertRGBtoFermiEx(float r, float g, float b, float sr, float& out_h, float& out_u, float& out_v)
+{
+    const bool use_atlas = (sr <= 0.0f || sr >= 1.0f);
+    const FermiParamsD p = FermiForSurround(static_cast<double>(sr));
+    const double tau_max = use_atlas ? GetFermiAtlasForSurround(sr).tau_max : (kFermiKItp * p.k_i * FermiPqFwdNits(kFermiYPeak));
     double tau, rad, theta;
-    LinearSrgbNitsToFermi(rn, gn, bn, tau, rad, theta);
+    LinearSrgbNitsToFermi(FermiSrgbToLinear(static_cast<double>(r)) * kFermiYPeak,
+                          FermiSrgbToLinear(static_cast<double>(g)) * kFermiYPeak,
+                          FermiSrgbToLinear(static_cast<double>(b)) * kFermiYPeak, p, tau, rad, theta);
     double u = 0.0;
-    if (rad > 1e-4 && tau > 1e-4 && tau < at.tau_max - 1e-4)
+    if (rad > 1e-4 && tau > 1e-4 && tau < tau_max - 1e-4)
     {
-        double rm = at.r_max_fast(tau, theta);
-        if (rad >= rm * 0.95)
-        {
-            const double tol = (tau > 100.0) ? 0.25 : 1e-6;
-            rm = FermiShootExact(tau, theta, 28, rad, 340.0, tol);
-        }
+        double rm = use_atlas ? GetFermiAtlasForSurround(sr).r_max_fast(tau, theta) : FermiShootRMaxExactSdr(tau, theta, p);
+        if (use_atlas && rad >= rm * 0.95)
+            rm = FermiShootRMaxExactSdr(tau, theta, p);
         u = (rm > 1e-12) ? (rad / rm) : 0.0;
     }
-    if (u < 0.0) u = 0.0;
-    if (u > 1.0) u = 1.0;
-    double v = tau / at.tau_max;
-    if (v < 0.0) v = 0.0;
-    if (v > 1.0) v = 1.0;
-
     out_h = static_cast<float>(theta / kFermiTwoPi);
-    out_u = static_cast<float>(u);
-    out_v = static_cast<float>(v);
+    out_u = static_cast<float>(FermiClamp(u, 0.0, 1.0));
+    out_v = static_cast<float>(FermiClamp(tau / tau_max, 0.0, 1.0));
 }
 
-void ImGui::ColorConvertFermitoRGB(float h, float u, float v, float& out_r, float& out_g, float& out_b)
+void ImGui::ColorConvertFermitoRGBEx(float h, float u, float v, float sr, float& out_r, float& out_g, float& out_b)
 {
-    const FermiBoundaryAtlas& at = GetFermiAtlas();
-    double vc = static_cast<double>(v);
-    if (vc < 0.0) vc = 0.0;
-    if (vc > 1.0) vc = 1.0;
-    double uc = static_cast<double>(u);
-    if (uc < 0.0) uc = 0.0;
-    if (uc > 1.0) uc = 1.0;
-    double hc = fmod(static_cast<double>(h), 1.0);
-    if (hc < 0.0) hc += 1.0;
-
-    const double tau = vc * at.tau_max;
-    const double theta = hc * kFermiTwoPi;
-    double rm = at.r_max_fast(tau, theta);
+    const bool use_atlas = (sr <= 0.0f || sr >= 1.0f);
+    const FermiParamsD p = FermiForSurround(static_cast<double>(sr));
+    const double tau_max = use_atlas ? GetFermiAtlasForSurround(sr).tau_max : (kFermiKItp * p.k_i * FermiPqFwdNits(kFermiYPeak));
+    const double vc = FermiClamp(static_cast<double>(v), 0.0, 1.0);
+    const double uc = FermiClamp(static_cast<double>(u), 0.0, 1.0);
+    const double tau = vc * tau_max, theta = FermiWrap01(static_cast<double>(h)) * kFermiTwoPi;
+    double rm = use_atlas ? GetFermiAtlasForSurround(sr).r_max_fast(tau, theta) : FermiShootRMaxExactSdr(tau, theta, p);
+    if (use_atlas && uc >= 0.95 && tau > 1e-4 && tau < tau_max - 1e-4)
+        rm = FermiShootRMaxExactSdr(tau, theta, p);
     double r_nits, g_nits, b_nits;
-    if (uc >= 0.95 && tau > 1e-4 && tau < at.tau_max - 1e-4)
+    const bool lmsp_ok = FermiToLinearSrgbNits(tau, uc * rm, theta, p, r_nits, g_nits, b_nits);
+    if (uc > 0.0 && (!lmsp_ok || !FermiContainsSrgbNits(r_nits, g_nits, b_nits, FermiTol(FermiMax3(r_nits, g_nits, b_nits), 1e-4))))
     {
-        const double tol = (tau > 100.0) ? 0.25 : 1e-6;
-        rm = FermiShootExact(tau, theta, 28, 0.0, 340.0, tol);
+        rm = FermiShootRMaxExactSdr(tau, theta, p);
+        FermiToLinearSrgbNits(tau, uc * rm, theta, p, r_nits, g_nits, b_nits);
     }
-    FermiToLinearSrgbNits(tau, uc * rm, theta, r_nits, g_nits, b_nits);
-    if (uc > 0.0 && !FermiContainsSrgbNits(r_nits, g_nits, b_nits, 0.25))
-    {
-        const double tol = (tau > 100.0) ? 0.25 : 1e-6;
-        rm = FermiShootExact(tau, theta, 28, 0.0, 340.0, tol);
-        FermiToLinearSrgbNits(tau, uc * rm, theta, r_nits, g_nits, b_nits);
-    }
-
     out_r = static_cast<float>(FermiLinearToSrgb(r_nits / kFermiYPeak));
     out_g = static_cast<float>(FermiLinearToSrgb(g_nits / kFermiYPeak));
     out_b = static_cast<float>(FermiLinearToSrgb(b_nits / kFermiYPeak));
 }
+
+float ImGui::ColorFermiChartRho(float tau, float s, float sr, int proj_mode)
+{
+    const FermiParamsD p = FermiForSurround(static_cast<double>(sr));
+    return static_cast<float>(FermiChartRhoD(p, FermiHuntScale(p, FermiTauToI(static_cast<double>(tau), p)), static_cast<double>(s), proj_mode));
+}
+
+float ImGui::ColorFermiInvChartRho(float tau, float rho, float sr, int proj_mode)
+{
+    const FermiParamsD p = FermiForSurround(static_cast<double>(sr));
+    return static_cast<float>(FermiInvChartRhoD(p, FermiHuntScale(p, FermiTauToI(static_cast<double>(tau), p)), static_cast<double>(rho), proj_mode));
+}
+
+float ImGui::ColorFermiConformalMagnification(float s, float sr)
+{
+    return static_cast<float>(FermiConformalMagD(FermiForSurround(static_cast<double>(sr)), static_cast<double>(s)));
+}
+
+ImVec2 ImGui::ColorFermiToChartXY(const Fermi f, float sr, int proj_mode)
+{
+    const double r = (f.r > 0.0f) ? static_cast<double>(f.r) : 0.0;
+    if (r <= 1e-12) return ImVec2(0.0f, 0.0f);
+    double rho = r;
+    if (proj_mode != ImGuiFermiProjMode_Fermi)
+    {
+        const FermiParamsD p = FermiForSurround(static_cast<double>(sr));
+        const double s_i = FermiHuntScale(p, FermiTauToI(static_cast<double>(f.tau), p));
+        const double s = sinh(p.alpha_c * r / (s_i > 1e-6 ? s_i : 1e-6)) * p.inv_ac;
+        rho = FermiChartRhoD(p, s_i, s, proj_mode);
+    }
+    return ImVec2(static_cast<float>(rho * cos(static_cast<double>(f.theta))), static_cast<float>(rho * sin(static_cast<double>(f.theta))));
+}
+
+ImGui::Fermi ImGui::ColorFermiChartXYToFermi(const ImVec2 xy, float tau, float sr, int proj_mode)
+{
+    const double x = static_cast<double>(xy.x), y = static_cast<double>(xy.y), rho = hypot(x, y);
+    double theta = atan2(y, x);
+    if (theta < 0.0) theta += kFermiTwoPi;
+    double r = rho;
+    if (proj_mode != ImGuiFermiProjMode_Fermi && rho > 1e-12)
+    {
+        const FermiParamsD p = FermiForSurround(static_cast<double>(sr));
+        const double s_i = FermiHuntScale(p, FermiTauToI(static_cast<double>(tau), p));
+        r = (s_i * p.inv_ac) * asinh(p.alpha_c * FermiInvChartRhoD(p, s_i, rho, proj_mode));
+    }
+    return { tau, static_cast<float>(r), static_cast<float>(theta) };
+}
+
+float ImGui::ColorFermiSliceCurvatureK(float s, float sr)
+{
+    return static_cast<float>(FermiSliceCurvatureKD(FermiForSurround(static_cast<double>(sr)), static_cast<double>(s)));
+}
+
+float ImGui::ColorFermiHueBarArcElement(float d_tau, float d_r, float d_theta, float r_mid, float tau_mid, float sr)
+{
+    const FermiParamsD p = FermiForSurround(static_cast<double>(sr));
+    const double s_i = FermiHuntScale(p, FermiTauToI(static_cast<double>(tau_mid), p));
+    return static_cast<float>(FermiHueBarArcElementD(p, static_cast<double>(d_tau), static_cast<double>(d_r),
+                                                     static_cast<double>(d_theta), static_cast<double>(r_mid), s_i));
+}
+
+float ImGui::ColorFermiPairDistanceLinearSRGB(const RGB a, const RGB b, float sr, bool use_dr)
+{
+    const FermiParamsD p = FermiForSurround(static_cast<double>(sr));
+    double u1[3], u2[3];
+    LinearSrgbNitsToItp(static_cast<double>(a.r) * kFermiYPeak, static_cast<double>(a.g) * kFermiYPeak, static_cast<double>(a.b) * kFermiYPeak, u1[0], u1[1], u1[2]);
+    LinearSrgbNitsToItp(static_cast<double>(b.r) * kFermiYPeak, static_cast<double>(b.g) * kFermiYPeak, static_cast<double>(b.b) * kFermiYPeak, u2[0], u2[1], u2[2]);
+    return static_cast<float>(FermiPairDistanceUD(p, u1, u2, use_dr));
+}
+
+// Legacy S_r = 0 (Dark Room) entry points (100% API-compatible)
+ImGui::Fermi ImGui::ColorConvertLinearSRGBtoFermi(const RGB c) { return ColorConvertLinearSRGBtoFermiEx(c, 0.0f); }
+ImGui::RGB ImGui::ColorConvertFermitoLinearSRGB(const Fermi f) { return ColorConvertFermitoLinearSRGBEx(f, 0.0f); }
+float ImGui::ColorFermiRMax(float tau, float theta) { return ColorFermiRMaxEx(tau, theta, 0.0f); }
+float ImGui::ColorFermiGlobalRMax() { return ColorFermiGlobalRMaxEx(0.0f); }
+float ImGui::ColorFermiTauMax() { return ColorFermiTauMaxEx(0.0f); }
+float ImGui::ColorFermiCuspV(float h) { return ColorFermiCuspVEx(h, 0.0f); }
+float ImGui::ColorFermiHueBarToH(float bar_y) { return ColorFermiHueBarToHEx(bar_y, 0.0f); }
+float ImGui::ColorFermiHToHueBar(float h) { return ColorFermiHToHueBarEx(h, 0.0f); }
+const ImVec4* ImGui::ColorFermiHueBarTable(int* out_steps) { return ColorFermiHueBarTableEx(0.0f, out_steps); }
+void ImGui::ColorConvertRGBtoFermi(float r, float g, float b, float& out_h, float& out_u, float& out_v) { ColorConvertRGBtoFermiEx(r, g, b, 0.0f, out_h, out_u, out_v); }
+void ImGui::ColorConvertFermitoRGB(float h, float u, float v, float& out_r, float& out_g, float& out_b) { ColorConvertFermitoRGBEx(h, u, v, 0.0f, out_r, out_g, out_b); }
 
 //-----------------------------------------------------------------------------
 // [SECTION] ImGuiStorage

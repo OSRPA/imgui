@@ -1070,19 +1070,45 @@ namespace ImGui
     // Fermi Geodesic-Polar (BT.2100 ICtCp on sRGB / BT.709 203 nits, LUT-accelerated)
     // - Fermi: (tau in [0, tau_max], r in [0, r_max] JND, theta in [0, 2*pi))
     // - Normalized cylinder: (h = theta/(2*pi) in [0,1], u = r/r_max in [0,1], v = tau/tau_max in [0,1])
+    // - Surround S_r in [0, 1] (CIE 248:2022): 0.0 = Dark Room, 1.0 = Bright Booth (full g(S_r = 1))
     struct Fermi { float tau, r, theta; };
     struct RGB { float r, g, b; };
-    IMGUI_API Fermi         ColorConvertLinearSRGBtoFermi(RGB c);                               // Linear sRGB [0,1] -> Fermi (tau, r, theta)
-    IMGUI_API RGB           ColorConvertFermitoLinearSRGB(Fermi f);                             // Fermi (tau, r, theta) -> linear sRGB [0,1]
-    IMGUI_API float         ColorFermiRMax(float tau, float theta);                             // Fast bilinear LUT lookup of r_max(tau, theta) in JNDs
-    IMGUI_API float         ColorFermiGlobalRMax();                                             // Global peak gamut chroma radius r_max across all (tau, theta) in JNDs
-    IMGUI_API float         ColorFermiTauMax();                                                 // Neutral-axis JND arc length at 203 nits white
+    struct FermiMetricParams { float alpha_c, alpha_h, k_i, beta, shear, gamma_i, inv_ac, inv_beta; };
+    enum ImGuiFermiProjMode_ { ImGuiFermiProjMode_Conformal = 0, ImGuiFermiProjMode_EqualArea = 1, ImGuiFermiProjMode_Fermi = 2 };
+    IMGUI_API Fermi         ColorConvertLinearSRGBtoFermi(RGB c);                               // Linear sRGB [0,1] -> Fermi (tau, r, theta) at S_r = 0
+    IMGUI_API RGB           ColorConvertFermitoLinearSRGB(Fermi f);                             // Fermi (tau, r, theta) -> linear sRGB [0,1] at S_r = 0
+    IMGUI_API float         ColorFermiRMax(float tau, float theta);                             // Fast bilinear LUT lookup of r_max(tau, theta) in JNDs at S_r = 0
+    IMGUI_API float         ColorFermiGlobalRMax();                                             // Global peak gamut chroma radius r_max across all (tau, theta) at S_r = 0
+    IMGUI_API float         ColorFermiTauMax();                                                 // Neutral-axis JND arc length at 203 nits white at S_r = 0
     IMGUI_API float         ColorFermiCuspV(float h);                                           // Normalized cusp lightness tau(theta)/tau_max for peak chroma at hue h in [0, 1]
     IMGUI_API float         ColorFermiHueBarToH(float bar_y);                                   // Map uniform-JND hue bar position [0,1] (Red at top) -> Fermi H in [0,1]
     IMGUI_API float         ColorFermiHToHueBar(float h);                                       // Inverse: Fermi H in [0,1] -> uniform-JND hue bar position [0,1]
     IMGUI_API const ImVec4* ColorFermiHueBarTable(int* out_steps = NULL);                       // Precomputed 96-step uniform-JND cusp RGB table (zero per-frame CPU cost)
     IMGUI_API void          ColorConvertRGBtoFermi(float r, float g, float b, float& out_h, float& out_u, float& out_v);
     IMGUI_API void          ColorConvertFermitoRGB(float h, float u, float v, float& out_r, float& out_g, float& out_b);
+    // Surround-conditioned g(S_r) + closed-form 2-D curved charts (Conformal / Equal-Area / Fermi Equidistant)
+    IMGUI_API FermiMetricParams ColorFermiMetricParams(float sr);
+    IMGUI_API Fermi         ColorConvertLinearSRGBtoFermiEx(RGB c, float sr);
+    IMGUI_API RGB           ColorConvertFermitoLinearSRGBEx(Fermi f, float sr);
+    IMGUI_API float         ColorFermiTauMaxEx(float sr);
+    IMGUI_API float         ColorFermiRMaxEx(float tau, float theta, float sr);
+    IMGUI_API float         ColorFermiShootRMaxExact(float tau, float theta, float sr);
+    IMGUI_API float         ColorFermiGlobalRMaxEx(float sr);
+    IMGUI_API float         ColorFermiGlobalChartRhoMaxEx(float sr, int proj_mode);
+    IMGUI_API float         ColorFermiCuspVEx(float h, float sr);
+    IMGUI_API float         ColorFermiHueBarToHEx(float bar_y, float sr);
+    IMGUI_API float         ColorFermiHToHueBarEx(float h, float sr);
+    IMGUI_API const ImVec4* ColorFermiHueBarTableEx(float sr, int* out_steps = NULL);
+    IMGUI_API void          ColorConvertRGBtoFermiEx(float r, float g, float b, float sr, float& out_h, float& out_u, float& out_v);
+    IMGUI_API void          ColorConvertFermitoRGBEx(float h, float u, float v, float sr, float& out_r, float& out_g, float& out_b);
+    IMGUI_API float         ColorFermiChartRho(float tau, float s, float sr, int proj_mode);
+    IMGUI_API float         ColorFermiInvChartRho(float tau, float rho, float sr, int proj_mode);
+    IMGUI_API float         ColorFermiConformalMagnification(float s, float sr);
+    IMGUI_API ImVec2        ColorFermiToChartXY(Fermi f, float sr, int proj_mode = ImGuiFermiProjMode_Conformal);
+    IMGUI_API Fermi         ColorFermiChartXYToFermi(ImVec2 xy, float tau, float sr, int proj_mode = ImGuiFermiProjMode_Conformal);
+    IMGUI_API float         ColorFermiSliceCurvatureK(float s, float sr);
+    IMGUI_API float         ColorFermiHueBarArcElement(float d_tau, float d_r, float d_theta, float r_mid, float tau_mid, float sr);
+    IMGUI_API float         ColorFermiPairDistanceLinearSRGB(RGB a, RGB b, float sr, bool use_dr = false);
     // Inputs Utilities: Raw Keyboard/Mouse/Gamepad Access
     // - Consider using the Shortcut() function instead of IsKeyPressed()/IsKeyChordPressed()! Shortcut() is easier to use and better featured (can do focus routing check).
     // - the ImGuiKey enum contains all possible keyboard, mouse and gamepad inputs (e.g. ImGuiKey_A, ImGuiKey_MouseLeft, ImGuiKey_GamepadDpadUp...).
@@ -1955,6 +1981,7 @@ enum ImGuiColorEditFlags_
     ImGuiColorEditFlags_AlphaOpaque     = 1 << 12,  //              // ColorEdit, ColorPicker, ColorButton: disable alpha in the preview,. Contrary to _NoAlpha it may still be edited when calling ColorEdit4()/ColorPicker4(). For ColorButton() this does the same as _NoAlpha.
     ImGuiColorEditFlags_AlphaNoBg       = 1 << 13,  //              // ColorEdit, ColorPicker, ColorButton: disable rendering a checkerboard background behind transparent color.
     ImGuiColorEditFlags_AlphaPreviewHalf= 1 << 14,  //              // ColorEdit, ColorPicker, ColorButton: display half opaque / half transparent preview.
+    ImGuiColorEditFlags_FermiBrightBooth= 1 << 15,  //              // ColorPicker: use CIE 248:2022 Bright Booth surround g(S_r = 1) instead of Dark Room g(S_r = 0).
 
     // User Options (right-click on widget to change some of them)
     // Current settings are stored in style.ColorEditFlags.
