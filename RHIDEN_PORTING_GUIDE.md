@@ -8,13 +8,16 @@ This document describes every Rhiden Option 1 color-science, geodesic drawing, f
 
 | File | Role |
 |---|---|
-| `imgui.h` | Public `ImGui::` Rhiden Option 1 APIs, `ImGuiRhidenParams`, `ImGuiRhidenRamp`, `ImGuiRhidenGlassStyle`, `ImGuiRhidenBlurRequest`, `ImGuiRhidenSdfRequest`, and 9 `ImDrawList::` geodesic/glass primitives. |
-| `imgui.cpp` | Option 1 Riemannian metric $g(S_r)$, BT.2100 ICtCp / Fermi / Gnomonic conversions, exact `FermiBoundaryAtlas` (`80×180`), in-gamut-preserving $C^2$ star-ray containment, O(1) Gnomonic-dome geodesic lerp, shortest-arc polar lerp, soft-weighted `(a + 0.08)` Gnomonic tint, chromatic-slice geodesic ramp solver + uniform 3-D JND arc-length LUT builder, and callback registries (`SetRhidenBlurCallback`, `SetRhidenSdfCallback`). |
-| `imgui_draw.cpp` | CPU fallback + GPU SDF callback dispatch for all 9 `ImDrawList` Rhiden primitives (`AddLineGeodesic`, `AddPolylineGeodesic` ×2, `AddRectGeodesic`, `AddRectGeodesicMultiColor`, `AddRectFilledGeodesic`, `AddRectFilledRhidenRamp`, `AddRectGlassRimRhiden`, `AddGlassCapsuleRhiden`). |
+| `imgui.h` | Public `ImGui::` Rhiden Option 1 APIs, `ImGuiRhidenParams`, `ImGuiRhidenRamp`, `ImGuiRhidenGlassStyle`, `ImGuiRhidenBlurRequest`, `ImGuiRhidenSdfRequest`, `ImGuiRhidenMeshPoint`, `ImGuiRhidenMeshStyle`, `ImGuiRhidenMeshRequest`, and 10 `ImDrawList::` geodesic/glass/mesh primitives. |
+| `imgui.cpp` | Option 1 Riemannian metric $g(S_r)$, BT.2100 ICtCp / Fermi / Gnomonic conversions, exact `FermiBoundaryAtlas` (`80×180`), in-gamut-preserving $C^2$ star-ray containment, O(1) Gnomonic-dome geodesic lerp, shortest-arc polar lerp, soft-weighted `(a + 0.08)` Gnomonic tint, chromatic-slice geodesic ramp solver + uniform 3-D JND arc-length LUT builder, scattered flowing mesh solver (`RhidenMeshSolve`, `RhidenMeshStepPoints`, `RhidenMeshEvalUV`, `RhidenMeshEvalUVLinear`), and callback registries (`SetRhidenBlurCallback`, `SetRhidenSdfCallback`, `SetRhidenMeshCallback`). |
+| `imgui_draw.cpp` | CPU fallback + GPU callback dispatch for all 10 `ImDrawList` Rhiden primitives (`AddLineGeodesic`, `AddPolylineGeodesic` ×2, `AddRectGeodesic`, `AddRectGeodesicMultiColor`, `AddRectFilledGeodesic`, `AddRectFilledRhidenRamp`, `AddRectGlassRimRhiden`, `AddGlassCapsuleRhiden`, `AddRhidenMeshGradient`). |
+| `imgui_widgets.cpp` | Fermi picker cylinder/slice integration + interactive `ImGui::RhidenMeshEditor` widget (handle drag/add/remove, live PCA axis readout, style scrubbers). |
+| `RHIDEN_MESH_GRADIENT.md` | Design spec, verified Option A math, empirical measurements, and porting reference for the scattered flowing mesh gradient. |
 | `examples/example_rhiden_hud/rhiden_hud_mockup.h` | Header-only drop-in Perceptual Pleasantness 2-D entity hitbox + Tab-HP glass overlay (`DrawRhidenEntityHudPleasantness`). Works on any backend with or without GPU blur/SDF callbacks. |
 | `examples/example_rhiden_hud/rhiden_sdf_primitives.glsl` | Standalone GLSL 450 (OpenGL 3.30 portable) vertex + fragment shader implementing Modes `0`–`3`, Gaussian `erf` pixel-footprint AA, 8-step Gnomonic geodesic lerp, linear premultiplied output, and zero-flat-drift IGN sub-LSB debanding. |
-| `examples/example_rhiden_hud/main_offscreen_verify.cpp` | Zero-dependency C++17 unit test suite + software rasterizer verifying all Option 1 invariants, primary-corner fixed points, `0.0000°` true hue drift, non-collapse lerp chroma, and ramp CV. |
-| `examples/example_rhiden_hud/rhiden_unified_poc.cpp` | 4-mode interactive Win32 + headless PNG PoC showing: (1) 4×4 mixed-twist Gnomonic mesh gradients, (2) geodesic `ImDrawList` primitives + CPU parity SDF callback, (3) 1×→4× cascading Rhiden Blur v2 with $C^\infty$ BK7 glass bevels, and (4) unified player+hitbox HUD. |
+| `examples/example_rhiden_hud/rhiden_mesh_gradient.glsl` | Standalone GLSL 450 (OpenGL 3.30 portable) vertex + fragment shader (1:1 parity with `../web/rhiden_mesh_gradient.wgsl`) implementing the 64-point (`2 KiB`) scattered flowing Gnomonic mesh gradient with curl flow, PCA 1-D collapse, vitality lift, and exact constant-`(I, θ)` $C^2$ star-ray containment. |
+| `examples/example_rhiden_hud/main_offscreen_verify.cpp` | Zero-dependency C++17 unit test suite + software rasterizer verifying all Option 1 invariants, primary-corner fixed points, `0.0000°` true hue drift, non-collapse lerp chroma, ramp CV, and all scattered mesh §6.4 invariants. |
+| `examples/example_rhiden_hud/rhiden_unified_poc.cpp` | Interactive Win32 + headless PNG PoC showing: (1) 4×4 mixed-twist Gnomonic mesh gradients, (2) geodesic `ImDrawList` primitives + CPU parity SDF callback, (3) 1×→4× cascading Rhiden Blur v2 with $C^\infty$ BK7 glass bevels, (4) unified player+hitbox HUD, and (5) Scattered Flowing Mesh Studio (`--export-mesh`, key `5`/`M`) with live `RhidenMeshEditor`, 4/8/16/48/64 presets, and collinear-drag `β` collapse. |
 
 ---
 
@@ -140,9 +143,14 @@ struct ImGuiRhidenSdfRequest {
   - `ImVec4 ColorRhidenGeodesicTint(const ImVec4& bg_srgb, const ImVec4& tint_srgb, float tint_alpha, float sr = -1.0f)` — soft-weighted `(a + 0.08)` Gnomonic linear-$s$ tint.
   - `void BuildRhidenGeodesicRamp(ImGuiRhidenRamp* out_ramp, const ImVec4* anchor_colors, int anchor_count, int lut_count = 256, float sr = -1.0f)` — build once at startup / theme change; O(1) lookup per frame via `SampleFloat4(t)` / `Sample(t)`.
   - `void BuildRhidenHealthRamp(ImGuiRhidenRamp* out_ramp, bool pleasantness_mode = true, float sr = -1.0f)` — `true`: Perceptual Pleasantness (`#FF4778 → #FFB057 → #38E8C6`), `false`: Physiological Ergonomic (`#F54242 → #F5A338 → #2AEAB4`).
-- **Backend Hooks**
+- **Backend Hooks & Scattered Flowing Mesh**
   - `void SetRhidenBlurCallback(ImDrawCallback callback, void* user_ctx = NULL)` / `GetRhidenBlurCallback`
   - `void SetRhidenSdfCallback(ImDrawCallback callback, void* user_ctx = NULL)` / `GetRhidenSdfCallback`
+  - `void SetRhidenMeshCallback(ImDrawCallback callback, void* user_ctx = NULL)` / `GetRhidenMeshCallback`
+  - `void RhidenMeshSolve(const ImGuiRhidenMeshPoint* points, int count, const ImGuiRhidenMeshStyle* style, ImGuiRhidenMeshRequest* out_req, float sr = -1.0f)` — per-frame CPU solver: canonical input sort (bit-identical order independence), Gnomonic `Q4 = (I, T', P', s^2)` packing, cumulative-weight k-NN (`cwKNN`) bandwidths clamped to `[0.45, 1.35] * d_char`, rotation-invariant 2×2 weighted PCA linearity collapse (`rho`, `beta`, `Axis`), and ascending projected stop sort.
+  - `void RhidenMeshStepPoints(ImGuiRhidenMeshPoint* points, int count, float dt, float bounds_margin = 0.04f)` — optional Lagrangian drift helper (`Pos += Vel * dt` with soft reflective bounds).
+  - `RGB RhidenMeshEvalUVLinear(...)` / `ImVec4 RhidenMeshEvalUV(...)` — exact CPU reference evaluator at normalized `(u, v) in [0, 1]^2`.
+  - `bool RhidenMeshEditor(const char* id, const ImVec2& size, ImGuiRhidenMeshPoint* points, int* count, ImGuiRhidenMeshStyle* style)` — interactive authoring canvas + handle/style controls.
 
 ### 3.3 `ImDrawList::` Primitives (`imgui.h`, `imgui_draw.cpp`)
 
@@ -156,6 +164,7 @@ struct ImGuiRhidenSdfRequest {
 | `AddRectFilledRhidenRamp` | Rounded capsule/rect filled from a pre-baked `ImGuiRhidenRamp` (supports cropped subranges `[t_min, t_max]` and vertical/horizontal axes with rounded caps + AA). |
 | `AddRectGlassRimRhiden` | Dispatches `ImGuiRhidenSdfRequest{Mode=1}` if SDF callback is registered; else emits 3-pass tapered optical bloom + vertical geodesic core + BK7 directional top-left glint. |
 | `AddGlassCapsuleRhiden` | Emits `ImGuiRhidenBlurRequest` via `AddCallback` (with copied userdata) if blur callback is registered, else draws smoked geodesic fallback fill, then draws convex glass rim + specular highlight. |
+| `AddRhidenMeshGradient` | Solves `ImGuiRhidenMeshRequest` once per frame via `RhidenMeshSolve` and dispatches `SetRhidenMeshCallback` if registered (followed by `ImDrawCallback_ResetRenderState`), else renders a pure-`ImDrawList` subdivided rounded-rect grid (`CpuGridCellPx`, default `12 px`). |
 
 ---
 
@@ -182,6 +191,21 @@ When `SetRhidenBlurCallback(MyBlurCallback, ctx)` is set, `AddGlassCapsuleRhiden
    - `s2 = tp*tp + pp*pp`, `e2 = max(Q.w * inv_w / E_NORM, s2)`, `ev2 = 16.0`
    - `gain = 1 + Vitality * (s2 / (s2 + ev2)) * (sqrt(e2 + ev2) / sqrt(s2 + ev2) - 1)`
    - Decode `(A, tp * gain, pp * gain)` via direct Fermi $C^2$ star-ray containment → apply soft-weighted `(a + 0.08)` Gnomonic tint with `req->TintColor`, `req->TintAlpha` → apply IGN sub-LSB debanding on 8-bit output.
+
+### 4.3 Scattered Flowing Mesh Gradient Hook (`SetRhidenMeshCallback` + `rhiden_mesh_gradient.{glsl,wgsl}`)
+Full design rationale, rejected alternatives, and empirical measurements live in [`RHIDEN_MESH_GRADIENT.md`](RHIDEN_MESH_GRADIENT.md). When `SetRhidenMeshCallback(MyMeshCallback, ctx)` is set, `AddRhidenMeshGradient` runs `RhidenMeshSolve()` on the CPU once per frame and emits an `ImDrawCmd` carrying `ImGuiRhidenMeshRequest` (followed automatically by `ImDrawCallback_ResetRenderState`).
+
+1. **Shaders:** Compile `examples/example_rhiden_hud/rhiden_mesh_gradient.glsl` (`#define RHIDEN_MESH_VERT` / `#define RHIDEN_MESH_FRAG`, or strip `binding = 0` + use `gl_VertexID` for OpenGL 3.30) or `../web/rhiden_mesh_gradient.wgsl` (WebGPU). Zero texture LUTs required: containment uses an in-gamut fast path plus 14-step exact constant-`(I, θ)` bisection + $C^2$ `tanh` knee (`u_0 = 0.995`).
+2. **Compact `2 KiB` Point UBO Packing (`std140` / WGSL uniform, 2144 bytes total):**
+   - Header (`96 B`): `u_rect = (Min.x, Min.y, Max.x, Max.y)`, `u_view_meta = (vp.x, vp.y, Rounding, Alpha)`, `u_flow = (Vitality, FlowAmplitude, FlowFrequency, Time * FlowSpeed)`, `u_pca = (Axis.x, Axis.y, MeanPos.x, MeanPos.y)`, `u_metric = (SurroundSr, Beta, Rho, 0)`, `u_flags = (Count, MaxInfluences, LinearCollapseToEndpoints, linear_out)`.
+   - Point arrays (`64 × 32 B = 2048 B`, already sorted by CPU along `Axis`): `u_q4[i] = req->Q4[i]` (`(I, T', P', s^2)`) and `u_geom[i] = (Pos[i].x, Pos[i].y, 0.5 / (Sigma[i] * Sigma[i]), Eta[i])`.
+3. **Scissor & Backdrop Rules:** Bind GPU scissor directly from `cmd->ClipRect` (ImGui does not clip user callbacks). If `req->Behind == 1`, sample the live destination attachment at callback time so layered frosted glass / HUD overlays compose accurately.
+4. **Verified Parity Vectors (`main_offscreen_verify.cpp`, $S_r = 1.0$, `Softness = 0.62`, `Vitality = 0.38`, `rho_lo = 0.05`, `rho_hi = 0.40`):**
+   - **Order independence** (`N = 16` reversed & shuffled): `bit_mismatch = 0`, `max_diff = 0.00e+00`.
+   - **Rotation invariance** (`30° / 60° / 137°`, `dev = 0 / 0.07 / 0.25`): `max_lin_err = 3.58e-07`, `max_dBeta = 2.38e-07`.
+   - **Collinear multi-stop exactness & 41-step `dev` sweep**: `beta = 1.000`, `handle_err = 1.19e-07`, max mean step `3.42 JND` (`2.16 ΔE00`, `1.61×` vs pure-2D motion baseline `2.12 JND`).
+   - **Pop-free point spawn (`w = 1e-4`, `cwKNN` + weight-safe 1-D)**: `max_2D_err = 2.22e-05`, `max_1D_err = 3.53e-05`.
+   - **Divergence-free curl & Containment (`Vitality = 1.0`)**: `max|div(v)| = 1.44e-09`, `0/256` OOG, `max_dH = 0.0000 deg` (`0/768` OOG across `N = 80→64`, `lim12`, `N = 48 topK = 8`).
 
 ---
 
@@ -234,10 +258,14 @@ zig c++ -std=c++17 -O2 -Wall -I. \
   -lgdi32 -luser32 -o rhiden_unified_poc.exe
 ./rhiden_unified_poc.exe --export-grid out_4mode.png
 ./rhiden_unified_poc.exe --export-hero out_hero.png
+./rhiden_unified_poc.exe --export-mesh out_mesh_studio.png
 
-# 3. Validate GLSL 450 SDF shader (both stages):
+# 3. Validate GLSL 450 SDF & Scattered Mesh shaders + WGSL mesh shader:
 naga --input-kind glsl --shader-stage vert -D RHIDEN_SDF_VERT=1 examples/example_rhiden_hud/rhiden_sdf_primitives.glsl
 naga --input-kind glsl --shader-stage frag -D RHIDEN_SDF_FRAG=1 examples/example_rhiden_hud/rhiden_sdf_primitives.glsl
+naga --input-kind glsl --shader-stage vert -D RHIDEN_MESH_VERT=1 examples/example_rhiden_hud/rhiden_mesh_gradient.glsl
+naga --input-kind glsl --shader-stage frag -D RHIDEN_MESH_FRAG=1 examples/example_rhiden_hud/rhiden_mesh_gradient.glsl
+naga ../web/rhiden_mesh_gradient.wgsl
 ```
 
 **Required PASS thresholds:**
@@ -247,7 +275,8 @@ naga --input-kind glsl --shader-stage frag -D RHIDEN_SDF_FRAG=1 examples/example
 - `Gnomonic T0 primary-corner fixed-point (6 pure primaries + gray)`: `max_lin_err < 0.015` (actual `0.0000`)
 - `Gnomonic GeodesicLerp mid r (JND)`: `B->R > 28`, `G->R > 28`, `B->W > 24`; `Polar Rose->Mint > 38`
 - `Pleasantness geodesic ramp`: `32-step CV < 3.5%` (actual `0.44%`), strictly rising `B_HK`
-- `naga` GLSL vert & frag: `Validation successful`
+- `Scattered Mesh Gradient (§6.4)`: bit-identical order independence (`bit_mismatch = 0`), rotation invariance (`< 1e-4`, actual `3.6e-7`), collinear handle exactness (`< 2e-3`, actual `1.2e-7`), pop-free `w=1e-4` point spawn (`< 2e-3`, actual `≤ 3.5e-5`), `max|div(v)| < 1e-5` (actual `1.4e-9`), `0/768` & `0/256` OOG, `0.0000 deg` containment hue drift
+- `naga` GLSL vert/frag & WGSL: `Validation successful`
 
 ---
 

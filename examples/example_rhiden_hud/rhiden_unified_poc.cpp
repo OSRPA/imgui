@@ -14,9 +14,10 @@
 //       -lgdi32 -luser32 -o rhiden_unified_poc.exe
 //
 // Usage:
-//   rhiden_unified_poc.exe                       -> Live interactive Win32 window (keys 1-4, Left/Right HP)
+//   rhiden_unified_poc.exe                       -> Live interactive Win32 window (keys 1-5, Left/Right HP)
 //   rhiden_unified_poc.exe --export-grid out.png -> Headless 1920x1080 4-Mode Overview PNG
 //   rhiden_unified_poc.exe --export-hero out.png -> Headless 1920x1080 Unified Player+Hitbox Hero PNG
+//   rhiden_unified_poc.exe --export-mesh out.png -> Headless 1920x1080 Scattered Flowing Mesh Studio PNG
 //-----------------------------------------------------------------------------
 
 #include "imgui.h"
@@ -527,6 +528,116 @@ static void PocRhidenSdfCallback(const ImDrawList*, const ImDrawCmd* cmd)
             }
         }
     }
+}
+
+// ============================================================================
+// Component 1B: Exact Per-Pixel Scattered Mesh Gradient Callback
+//               (1:1 CPU parity with rhiden_mesh_gradient.{glsl,wgsl},
+//                honors cmd->ClipRect scissor & rounded-box Gaussian AA)
+// ============================================================================
+static void PocRhidenMeshCallback(const ImDrawList*, const ImDrawCmd* cmd)
+{
+    const auto* req = static_cast<const ImGuiRhidenMeshRequest*>(cmd->UserCallbackData);
+    if (!req || !req->UserContext || req->Count <= 0) return;
+    PocFb* fb = static_cast<PocFb*>(req->UserContext);
+
+    const float rmin_x = std::min(req->Min.x, req->Max.x);
+    const float rmin_y = std::min(req->Min.y, req->Max.y);
+    const float rmax_x = std::max(req->Min.x, req->Max.x);
+    const float rmax_y = std::max(req->Min.y, req->Max.y);
+    const float rw = rmax_x - rmin_x, rh = rmax_y - rmin_y;
+    if (rw <= 0.0f || rh <= 0.0f || req->Alpha <= 1e-4f) return;
+
+    const int x0 = std::max({ 0, (int)floorf(rmin_x) - 1, (int)floorf(cmd->ClipRect.x) });
+    const int y0 = std::max({ 0, (int)floorf(rmin_y) - 1, (int)floorf(cmd->ClipRect.y) });
+    const int x1 = std::min({ fb->W - 1, (int)ceilf(rmax_x) + 1, (int)ceilf(cmd->ClipRect.z) });
+    const int y1 = std::min({ fb->H - 1, (int)ceilf(rmax_y) + 1, (int)ceilf(cmd->ClipRect.w) });
+    if (x0 > x1 || y0 > y1) return;
+
+    const float cx = 0.5f * (rmin_x + rmax_x), cy = 0.5f * (rmin_y + rmax_y);
+    const float hx = 0.5f * rw, hy = 0.5f * rh;
+    const float rr = std::min(req->Rounding, std::min(hx, hy));
+    const float inv_w = 1.0f / rw, inv_h = 1.0f / rh;
+
+    for (int y = y0; y <= y1; ++y)
+    {
+        const float py = (float)y + 0.5f;
+        const float uv_y = std::clamp((py - rmin_y) * inv_h, 0.0f, 1.0f);
+        const float qy = fabsf(py - cy) - (hy - rr);
+        for (int x = x0; x <= x1; ++x)
+        {
+            const float px = (float)x + 0.5f;
+            float cov = 1.0f;
+            if (rr > 0.0f)
+            {
+                const float qx = fabsf(px - cx) - (hx - rr);
+                const float sdf = hypotf(std::max(qx, 0.0f), std::max(qy, 0.0f)) + std::min(std::max(qx, qy), 0.0f) - rr;
+                cov = SdfGaussianCov(sdf, 1.0f);
+            }
+            else if (px < rmin_x || px > rmax_x || py < rmin_y || py > rmax_y)
+            {
+                cov = 0.0f;
+            }
+            const float a = req->Alpha * cov;
+            if (a <= 1e-4f) continue;
+
+            const float uv_x = std::clamp((px - rmin_x) * inv_w, 0.0f, 1.0f);
+            const ImVec4 col = ImGui::RhidenMeshEvalUV(*req, uv_x, uv_y);
+            fb->Blend(x, y, col.x, col.y, col.z, a);
+        }
+    }
+}
+
+// ============================================================================
+// Scattered Flowing Mesh Gradient Presets & Showcase (4 / 8 / 16 / 48 / 64 + Collinear)
+// ============================================================================
+static void BuildScatteredMeshPreset(int preset_kind, ImGuiRhidenMeshPoint* out_pts, int* out_count, float collinear_dev = 0.0f)
+{
+    static const ImVec4 kPalette8[8] = {
+        ImVec4(0.09f, 0.30f, 1.00f, 1.0f), // Sapphire
+        ImVec4(0.00f, 0.78f, 1.00f, 1.0f), // Cyan
+        ImVec4(0.14f, 0.90f, 0.70f, 1.0f), // Mint
+        ImVec4(1.00f, 0.87f, 0.25f, 1.0f), // Gold
+        ImVec4(1.00f, 0.45f, 0.20f, 1.0f), // Amber
+        ImVec4(1.00f, 0.18f, 0.50f, 1.0f), // Magenta-Rose
+        ImVec4(0.66f, 0.24f, 0.98f, 1.0f), // Violet
+        ImVec4(0.95f, 0.97f, 1.00f, 1.0f), // Ice
+    };
+    static const ImVec4 kCollinear4[4] = {
+        ImVec4(0.08f, 0.25f, 0.96f, 1.0f), // Sapphire
+        ImVec4(0.92f, 0.16f, 0.65f, 1.0f), // Magenta
+        ImVec4(0.98f, 0.76f, 0.14f, 1.0f), // Gold
+        ImVec4(0.14f, 0.90f, 0.68f, 1.0f), // Mint
+    };
+
+    if (preset_kind == 0)
+    {
+        // 4-handle collinear-to-2D drag demo
+        const float d = std::clamp(collinear_dev, 0.0f, 0.42f);
+        out_pts[0] = ImGuiRhidenMeshPoint(ImVec2(0.12f, 0.50f),     kCollinear4[0]);
+        out_pts[1] = ImGuiRhidenMeshPoint(ImVec2(0.37f, 0.50f - d), kCollinear4[1]);
+        out_pts[2] = ImGuiRhidenMeshPoint(ImVec2(0.63f, 0.50f + d), kCollinear4[2]);
+        out_pts[3] = ImGuiRhidenMeshPoint(ImVec2(0.88f, 0.50f),     kCollinear4[3]);
+        *out_count = 4;
+        return;
+    }
+
+    const int counts[5] = { 4, 8, 16, 48, 64 };
+    const int n = counts[std::clamp(preset_kind - 1, 0, 4)];
+    uint32_t rng = 42u + (uint32_t)n * 2654435761u;
+    auto next_f = [&]() -> float {
+        rng = rng * 1664525u + 1013904223u;
+        return (float)(rng >> 8) / 16777216.0f;
+    };
+    for (int i = 0; i < n; ++i)
+    {
+        const float px = 0.06f + 0.88f * next_f();
+        const float py = 0.06f + 0.88f * next_f();
+        const float vx = (next_f() - 0.5f) * 0.09f;
+        const float vy = (next_f() - 0.5f) * 0.09f;
+        out_pts[i] = ImGuiRhidenMeshPoint(ImVec2(px, py), kPalette8[i % 8], 0.0f, 1.0f, ImVec2(vx, vy));
+    }
+    *out_count = n;
 }
 
 static void PocRasterize(const ImDrawData* dd, PocFb& fb)
@@ -1084,7 +1195,190 @@ static void RenderUnifiedHero(PocFb& fb, const ImGuiRhidenRamp& hp_ramp, float h
         dl->AddText(font, 14.5f, ImVec2(640.0f, 1006.0f), IM_COL32(198, 214, 234, 255),
                     "Active Stack:  [1] 11% HP-Reactive 4x4 Rhiden Mesh Aura  +  [2] Rhiden Blur v2 Frosted Capsules (a+0.08, C^inf BK7 bevel)  +  [3] 3-D Geodesic Rim, Bar & Aim Tracer");
         dl->AddText(font, 13.0f, ImVec2(48.0f, 1040.0f), IM_COL32(130, 148, 174, 255),
-                    "Run without flags on Windows for live interactive mode (Keys 1/2 toggle views, Left/Right adjust HP, Space animates mesh phase).");
+                    "Run without flags on Windows for live interactive mode (Keys 1/4/5 toggle views, Left/Right adjust HP, Space animates mesh phase).");
+    }
+    ImGui::Render();
+    ImDrawData* dd = ImGui::GetDrawData();
+    fb.SyncTextures(dd);
+    PocRasterize(dd, fb);
+}
+
+// ============================================================================
+// Render Mode C: Scattered Flowing Mesh Gradient Studio (1920x1080)
+//   - Left-Top:   Interactive ImGui::RhidenMeshEditor (live handle drag/add/remove + scrubbers)
+//   - Right-Top:  Preset cloud gallery (N=8 static, N=16+flow, N=48+flow, N=64 cap+flow)
+//   - Bottom Row: Collinear-drag PCA linearity collapse (dev = 0.00 -> 0.06 -> 0.14 -> 0.30)
+// ============================================================================
+struct MeshStudioState
+{
+    ImGuiRhidenMeshPoint Points[IM_RHIDEN_MESH_MAX_POINTS];
+    int                  Count = 0;
+    ImGuiRhidenMeshStyle Style;
+    int                  ActivePreset = 2; // 0=Collinear, 1=4pt, 2=8pt, 3=16pt, 4=48pt, 5=64pt
+    bool                 FlowEnabled = true;
+    bool                 UseGpuParityCallback = true;
+    float                CollinearDev = 0.06f;
+
+    MeshStudioState()
+    {
+        Style.Softness             = 0.62f;
+        Style.Vitality             = 0.38f;
+        Style.FlowAmplitude        = 0.08f;
+        Style.FlowSpeed            = 1.0f;
+        Style.FlowFrequency        = 2.2f;
+        Style.LinearityThresholdLo = 0.05f;
+        Style.LinearityThresholdHi = 0.40f;
+        Style.Rounding             = 10.0f;
+        Style.CpuGridCellPx        = 12;
+        BuildScatteredMeshPreset(ActivePreset, Points, &Count, CollinearDev);
+    }
+};
+
+static void RenderScatteredMeshStudio(PocFb& fb, const ImGuiRhidenRamp& hp_ramp, MeshStudioState& studio, float anim_time, bool headless_export)
+{
+    fb.Init(1920, 1080, ImVec4(13.0f / 255.0f, 16.0f / 255.0f, 24.0f / 255.0f, 1.0f));
+    ImGui::SetRhidenBlurCallback(PocRhidenBlurCallback, &fb);
+    ImGui::SetRhidenSdfCallback(PocRhidenSdfCallback, &fb);
+    ImGui::SetRhidenMeshCallback(studio.UseGpuParityCallback ? PocRhidenMeshCallback : NULL, &fb);
+
+    studio.Style.Time = anim_time;
+    if (!studio.FlowEnabled)
+        studio.Style.FlowAmplitude = 0.0f;
+    else if (studio.Style.FlowAmplitude <= 1e-4f)
+        studio.Style.FlowAmplitude = 0.08f;
+
+    ImGui::NewFrame();
+    {
+        ImDrawList* bg = ImGui::GetBackgroundDrawList();
+        ImFont* font = ImGui::GetFont();
+
+        // Header
+        bg->AddText(font, 32.0f, ImVec2(40.0f, 20.0f), IM_COL32(104, 216, 255, 255),
+                    "Rhiden Option 1 — Scattered Flowing Mesh Gradient Studio (Option A)");
+        bg->AddText(font, 15.5f, ImVec2(40.0f, 58.0f), IM_COL32(158, 176, 202, 255),
+                    "Adaptive cwKNN Softmax (Gnomonic I,T',P',s^2) · Continuous PCA Linearity Collapse · Divergence-Free Curl Flow · Vitality + C^2 Contain");
+        bg->AddRectFilledRhidenRamp(ImVec2(0.0f, 90.0f), ImVec2(1920.0f, 92.5f), hp_ramp, false, 0.0f, 1.0f, 0.0f, ImDrawFlags_RoundNone, 64, 0.92f);
+
+        // --- Left-Top Panel: Live Interactive ImGui::RhidenMeshEditor ---
+        ImGui::SetNextWindowPos(ImVec2(40.0f, 108.0f), ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(760.0f, 588.0f), ImGuiCond_Always);
+        ImGui::Begin("Interactive RhidenMeshEditor (Drag / Double-Click Add / Right-Click Remove)", NULL,
+                     ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoResize | ImGuiWindowFlags_NoCollapse);
+        {
+            const char* preset_names[6] = { "Collinear", "4 pt", "8 pt", "16 pt", "48 pt", "64 pt" };
+            for (int p = 0; p < 6; ++p)
+            {
+                if (p > 0) ImGui::SameLine();
+                if (ImGui::Button(preset_names[p]))
+                {
+                    studio.ActivePreset = p;
+                    BuildScatteredMeshPreset(p, studio.Points, &studio.Count, studio.CollinearDev);
+                }
+            }
+            ImGui::SameLine();
+            ImGui::Checkbox("Flow", &studio.FlowEnabled);
+            ImGui::SameLine();
+            ImGui::Checkbox("Per-Pixel CB", &studio.UseGpuParityCallback);
+            if (studio.ActivePreset == 0)
+            {
+                if (ImGui::SliderFloat("Collinear Deviation", &studio.CollinearDev, 0.0f, 0.35f, "%.3f"))
+                    BuildScatteredMeshPreset(0, studio.Points, &studio.Count, studio.CollinearDev);
+            }
+            ImGui::RhidenMeshEditor("##studio_mesh", ImVec2(736.0f, 302.0f), studio.Points, &studio.Count, &studio.Style);
+        }
+        ImGui::End();
+
+        // --- Right-Top Panel: Preset Cloud Gallery (N=8, 16, 48, 64) ---
+        const float gx0 = 824.0f, gy0 = 108.0f, gw = 516.0f, gh = 282.0f, gap = 24.0f;
+        struct CloudCard { int preset; const char* title; const char* sub; float amp; float t; };
+        const CloudCard cards[4] = {
+            { 2, "N = 8  Static Cloud",             "Softness=0.62  Vit=0.38  Flow=0.00  (Pure 2-D)",   0.00f, 0.0f },
+            { 3, "N = 16  + Curl Flow",             "Amp=0.11  Freq=2.2  Area-Preserving div(v)=0",     0.11f, anim_time + 1.4f },
+            { 4, "N = 48  + Curl Flow",             "Amp=0.08  Vit=0.38  Full 48-pt Convex Softmax",    0.08f, anim_time + 0.7f },
+            { 5, "N = 64  (Hard Cap) + Curl Flow",  "Amp=0.08  64*32B = 2 KiB UBO  0.00% OOG",          0.08f, anim_time + 2.1f },
+        };
+        for (int c = 0; c < 4; ++c)
+        {
+            const int col_i = c % 2, row_i = c / 2;
+            const float x = gx0 + col_i * (gw + gap);
+            const float y = gy0 + row_i * (gh + gap);
+            ImGuiRhidenMeshPoint pts[IM_RHIDEN_MESH_MAX_POINTS];
+            int cnt = 0;
+            BuildScatteredMeshPreset(cards[c].preset, pts, &cnt);
+
+            ImGuiRhidenMeshStyle st;
+            st.Softness      = 0.62f;
+            st.Vitality      = 0.38f;
+            st.FlowAmplitude = cards[c].amp;
+            st.FlowFrequency = 2.2f;
+            st.Time          = cards[c].t;
+            st.Rounding      = 10.0f;
+            st.CpuGridCellPx = headless_export ? 8 : 16;
+
+            bg->AddRectFilled(ImVec2(x, y), ImVec2(x + gw, y + gh), IM_COL32(18, 24, 36, 248), 10.0f);
+            bg->AddRhidenMeshGradient(ImVec2(x + 2.0f, y + 32.0f), ImVec2(x + gw - 2.0f, y + gh - 2.0f), pts, cnt, &st, ImDrawFlags_RoundBottom);
+            bg->AddRectFilled(ImVec2(x, y), ImVec2(x + gw, y + 34.0f), IM_COL32(18, 24, 36, 250), 10.0f, ImDrawFlags_RoundTop);
+            bg->AddText(font, 15.0f, ImVec2(x + 12.0f, y + 8.0f), IM_COL32(104, 216, 255, 255), cards[c].title);
+            const ImVec2 ts = font->CalcTextSizeA(12.0f, 1e6f, 0.0f, cards[c].sub);
+            bg->AddText(font, 12.0f, ImVec2(x + gw - 12.0f - ts.x, y + 10.0f), IM_COL32(166, 184, 208, 255), cards[c].sub);
+            bg->AddRect(ImVec2(x, y), ImVec2(x + gw, y + gh), IM_COL32(62, 82, 110, 215), 10.0f, 0, 1.3f);
+        }
+
+        // --- Bottom Strip: Continuous PCA Linearity Collapse Demo (dev = 0.00 -> 0.06 -> 0.14 -> 0.30) ---
+        const float by0 = 716.0f, bh = 312.0f, bw = 442.0f, bgap = 24.0f;
+        bg->AddText(font, 16.0f, ImVec2(40.0f, by0), IM_COL32(56, 232, 198, 255),
+                    "Continuous PCA Linearity Collapse (rho_lo = 0.05 -> rho_hi = 0.40 · Multi-Stop 1-D <-> 2-D Softmax, Zero Snap):");
+        const float devs[4] = { 0.00f, 0.06f, 0.14f, 0.30f };
+        for (int k = 0; k < 4; ++k)
+        {
+            const float x = 40.0f + k * (bw + bgap);
+            const float y = by0 + 28.0f;
+            const float ch = bh - 28.0f;
+            ImGuiRhidenMeshPoint pts[4];
+            int cnt = 4;
+            BuildScatteredMeshPreset(0, pts, &cnt, devs[k]);
+
+            ImGuiRhidenMeshStyle st;
+            st.Softness             = 0.62f;
+            st.Vitality             = 0.38f;
+            st.FlowAmplitude        = 0.0f;
+            st.LinearityThresholdLo = 0.05f;
+            st.LinearityThresholdHi = 0.40f;
+            st.Rounding             = 10.0f;
+            st.CpuGridCellPx        = headless_export ? 8 : 16;
+
+            ImGuiRhidenMeshRequest req;
+            ImGui::RhidenMeshSolve(pts, cnt, &st, &req);
+
+            const ImVec2 cmin(x, y + 30.0f), cmax(x + bw, y + ch);
+            bg->AddRectFilled(ImVec2(x, y), ImVec2(x + bw, y + ch), IM_COL32(18, 24, 36, 248), 10.0f);
+            bg->AddRhidenMeshGradient(cmin, cmax, pts, cnt, &st, ImDrawFlags_RoundBottom);
+            bg->AddRectFilled(ImVec2(x, y), ImVec2(x + bw, y + 32.0f), IM_COL32(18, 24, 36, 250), 10.0f, ImDrawFlags_RoundTop);
+
+            // Overlay PCA axis & handle positions so the collinearity transition is directly readable
+            if (req.Beta > 0.02f)
+            {
+                const float u0 = req.ProjU[0], u1 = req.ProjU[cnt - 1];
+                const ImVec2 pa(cmin.x + (req.MeanPos.x + req.Axis.x * u0) * bw, cmin.y + (req.MeanPos.y + req.Axis.y * u0) * (ch - 32.0f));
+                const ImVec2 pb(cmin.x + (req.MeanPos.x + req.Axis.x * u1) * bw, cmin.y + (req.MeanPos.y + req.Axis.y * u1) * (ch - 32.0f));
+                bg->AddLine(pa, pb, IM_COL32(255, 255, 255, (int)(req.Beta * 200.0f)), 1.6f);
+            }
+            for (int i = 0; i < cnt; ++i)
+            {
+                const ImVec2 hp(cmin.x + pts[i].Pos.x * bw, cmin.y + pts[i].Pos.y * (ch - 32.0f));
+                bg->AddCircleFilled(hp, 7.5f, IM_COL32(8, 12, 20, 185), 18);
+                bg->AddCircleFilled(hp, 5.5f, ImGui::ColorConvertFloat4ToU32(pts[i].Color), 18);
+                bg->AddCircle(hp, 6.0f, IM_COL32(255, 255, 255, 235), 18, 1.4f);
+            }
+
+            char hdr[96];
+            snprintf(hdr, sizeof(hdr), "dev=%.2f  |  rho=%.3f  |  beta=%.3f", devs[k], req.Rho, req.Beta);
+            bg->AddText(font, 14.5f, ImVec2(x + 12.0f, y + 7.0f), IM_COL32(238, 246, 255, 255), hdr);
+            bg->AddRect(ImVec2(x, y), ImVec2(x + bw, y + ch), IM_COL32(62, 82, 110, 215), 10.0f, 0, 1.3f);
+        }
+
+        bg->AddText(font, 13.0f, ImVec2(40.0f, 1044.0f), IM_COL32(132, 148, 172, 255),
+                    "Keys: 1=4-Mode Grid · 4=Unified Hero · 5=Scattered Mesh Studio · F=Flow Toggle · C=Per-Pixel/Fallback Toggle · Space=Step Time");
     }
     ImGui::Render();
     ImDrawData* dd = ImGui::GetDrawData();
@@ -1095,21 +1389,44 @@ static void RenderUnifiedHero(PocFb& fb, const ImGuiRhidenRamp& hp_ramp, float h
 #ifdef _WIN32
 struct WinAppState
 {
-    int   ViewMode = 0; // 0 = 4-Mode Grid, 1 = Hero Unified Player+Hitbox
+    int   ViewMode = 0; // 0 = 4-Mode Grid, 1 = Hero Unified Player+Hitbox, 2 = Scattered Mesh Studio
     float Hp = 20.0f;
     float HpLow = 7.0f;
     float Phase = 0.0f;
     bool  Dirty = true;
+    MeshStudioState Studio;
 };
 
 static LRESULT CALLBACK PocWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
 {
     auto* st = reinterpret_cast<WinAppState*>(GetWindowLongPtrA(hwnd, GWLP_USERDATA));
+    if (st && ImGui::GetCurrentContext() != NULL)
+    {
+        auto map_mouse = [&]()
+        {
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            const float cw = (float)std::max<LONG>(1, rc.right - rc.left);
+            const float ch = (float)std::max<LONG>(1, rc.bottom - rc.top);
+            const float mx = (float)(short)LOWORD(lp) * (1920.0f / cw);
+            const float my = (float)(short)HIWORD(lp) * (1080.0f / ch);
+            ImGui::GetIO().AddMousePosEvent(mx, my);
+        };
+        if (msg == WM_MOUSEMOVE)     { map_mouse(); st->Dirty = true; return 0; }
+        if (msg == WM_LBUTTONDOWN)   { SetCapture(hwnd); map_mouse(); ImGui::GetIO().AddMouseButtonEvent(0, true);  st->Dirty = true; return 0; }
+        if (msg == WM_LBUTTONDBLCLK) { SetCapture(hwnd); map_mouse(); ImGui::GetIO().AddMouseButtonEvent(0, true);  st->Dirty = true; return 0; }
+        if (msg == WM_LBUTTONUP)     { ReleaseCapture(); map_mouse(); ImGui::GetIO().AddMouseButtonEvent(0, false); st->Dirty = true; return 0; }
+        if (msg == WM_RBUTTONDOWN)   { map_mouse(); ImGui::GetIO().AddMouseButtonEvent(1, true);  st->Dirty = true; return 0; }
+        if (msg == WM_RBUTTONUP)     { map_mouse(); ImGui::GetIO().AddMouseButtonEvent(1, false); st->Dirty = true; return 0; }
+    }
     if (msg == WM_KEYDOWN && st)
     {
         if (wp == VK_ESCAPE) { PostQuitMessage(0); return 0; }
-        if (wp == '1' || wp == '4') { st->ViewMode = (wp == '4') ? 1 : 0; st->Dirty = true; }
-        if (wp == '2' || wp == '3') { st->ViewMode = 0; st->Dirty = true; }
+        if (wp == '1' || wp == '2' || wp == '3') { st->ViewMode = 0; st->Dirty = true; }
+        if (wp == '4') { st->ViewMode = 1; st->Dirty = true; }
+        if (wp == '5' || wp == 'M') { st->ViewMode = 2; st->Dirty = true; }
+        if (wp == 'F') { st->Studio.FlowEnabled = !st->Studio.FlowEnabled; st->Dirty = true; }
+        if (wp == 'C') { st->Studio.UseGpuParityCallback = !st->Studio.UseGpuParityCallback; st->Dirty = true; }
         if (wp == VK_LEFT)  { st->HpLow = std::max(1.0f, st->HpLow - 1.0f); st->Dirty = true; }
         if (wp == VK_RIGHT) { st->HpLow = std::min(20.0f, st->HpLow + 1.0f); st->Dirty = true; }
         if (wp == VK_SPACE) { st->Phase += 0.45f; st->Dirty = true; }
@@ -1152,6 +1469,17 @@ int main(int argc, char** argv)
         RenderUnifiedHero(fb, hp_ramp, 20.0f, 7.0f, 12.0f, 0.35f);
         if (!PocSaveRgbPng(argv[2], fb.W, fb.H, fb.Rgb)) { fprintf(stderr, "Write failed: %s\n", argv[2]); return 1; }
         printf("[PASS] Exported Unified Player+Hitbox Hero (1920x1080) -> %s\n", argv[2]);
+        ImGui::DestroyContext();
+        return 0;
+    }
+    if (argc >= 3 && strcmp(argv[1], "--export-mesh") == 0)
+    {
+        PocFb fb;
+        MeshStudioState studio;
+        studio.UseGpuParityCallback = true;
+        RenderScatteredMeshStudio(fb, hp_ramp, studio, 0.65f, true);
+        if (!PocSaveRgbPng(argv[2], fb.W, fb.H, fb.Rgb)) { fprintf(stderr, "Write failed: %s\n", argv[2]); return 1; }
+        printf("[PASS] Exported Scattered Flowing Mesh Gradient Studio (1920x1080) -> %s\n", argv[2]);
         ImGui::DestroyContext();
         return 0;
     }
@@ -1232,12 +1560,13 @@ int main(int argc, char** argv)
     // Live Interactive Win32 Window (1280x720 preview scaled smoothly from 1920x1080 framebuffer)
     WinAppState app;
     WNDCLASSA wc = {};
+    wc.style         = CS_DBLCLKS;
     wc.lpfnWndProc   = PocWndProc;
     wc.hInstance     = GetModuleHandleA(NULL);
     wc.lpszClassName = "RhidenUnifiedPocWnd";
     wc.hCursor       = LoadCursor(NULL, IDC_ARROW);
     RegisterClassA(&wc);
-    HWND hwnd = CreateWindowA(wc.lpszClassName, "Rhiden Option 1 — Unified 4-Mode PoC (Keys: 1=Grid, 4=Hero, Left/Right=HP, Space=Animate)",
+    HWND hwnd = CreateWindowA(wc.lpszClassName, "Rhiden Option 1 — Unified PoC (Keys: 1=Grid, 4=Hero, 5=Mesh Studio, F=Flow, Space=Animate)",
                               WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, 1320, 780, NULL, NULL, wc.hInstance, NULL);
     SetWindowLongPtrA(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(&app));
 
@@ -1259,10 +1588,16 @@ int main(int argc, char** argv)
             TranslateMessage(&msg);
             DispatchMessageA(&msg);
         }
+        if (app.ViewMode == 2 && app.Studio.FlowEnabled)
+        {
+            app.Phase += 0.03f;
+            app.Dirty = true;
+        }
         if (app.Dirty)
         {
-            if (app.ViewMode == 0) RenderFourModeOverview(fb, hp_ramp, app.Hp, std::min(20.0f, app.HpLow + 5.0f), app.Phase);
-            else                   RenderUnifiedHero(fb, hp_ramp, app.Hp, app.HpLow, std::min(20.0f, app.HpLow + 5.0f), app.Phase);
+            if (app.ViewMode == 0)      RenderFourModeOverview(fb, hp_ramp, app.Hp, std::min(20.0f, app.HpLow + 5.0f), app.Phase);
+            else if (app.ViewMode == 1) RenderUnifiedHero(fb, hp_ramp, app.Hp, app.HpLow, std::min(20.0f, app.HpLow + 5.0f), app.Phase);
+            else                        RenderScatteredMeshStudio(fb, hp_ramp, app.Studio, app.Phase, false);
             for (int i = 0; i < 1920 * 1080; ++i)
             {
                 bgra[i * 4 + 0] = (uint8_t)std::clamp((int)(fb.Rgb[i * 3 + 2] * 255.0f + 0.5f), 0, 255);

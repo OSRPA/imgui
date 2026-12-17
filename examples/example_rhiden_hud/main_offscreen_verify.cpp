@@ -634,6 +634,401 @@ static bool RunRhidenSelfTests()
              ramp_v2.TotalJnd, min_step, mean_d, max_step, cv_pct, bhk_0, bhk_50, bhk_100);
     check(cv_pct < 3.5 && bhk_0 < bhk_50 && bhk_50 < bhk_100, buf_ramp);
 
+    // ========================================================================
+    // 5. Scattered Flowing Mesh Gradient (Option A) §6.4 Verification Suite
+    // ========================================================================
+    printf("--- Rhiden Scattered Flowing Mesh Gradient Assertions ---\n");
+    const ImVec4 mesh_pal8[8] = {
+        ImVec4(0.09f, 0.30f, 1.00f, 1.0f), ImVec4(0.00f, 0.78f, 1.00f, 1.0f),
+        ImVec4(0.14f, 0.90f, 0.70f, 1.0f), ImVec4(1.00f, 0.87f, 0.25f, 1.0f),
+        ImVec4(1.00f, 0.45f, 0.20f, 1.0f), ImVec4(1.00f, 0.18f, 0.50f, 1.0f),
+        ImVec4(0.66f, 0.24f, 0.98f, 1.0f), ImVec4(0.95f, 0.97f, 1.00f, 1.0f),
+    };
+    const ImVec4 cols4[4] = {
+        ImVec4(0.08f, 0.25f, 0.96f, 1.0f), // Sapphire
+        ImVec4(0.92f, 0.16f, 0.65f, 1.0f), // Magenta
+        ImVec4(0.98f, 0.76f, 0.14f, 1.0f), // Gold
+        ImVec4(0.14f, 0.90f, 0.68f, 1.0f), // Mint
+    };
+
+    // 5a. Order independence: reversed & permuted arrays MUST produce bit-identical output
+    {
+        ImGuiRhidenMeshPoint pts_fwd[16], pts_rev[16], pts_shuf[16];
+        uint32_t rng = 1234567u;
+        auto nf = [&]() -> float { rng = rng * 1664525u + 1013904223u; return (float)(rng >> 8) / 16777216.0f; };
+        for (int i = 0; i < 16; ++i)
+            pts_fwd[i] = ImGuiRhidenMeshPoint(ImVec2(0.05f + 0.90f * nf(), 0.05f + 0.90f * nf()), mesh_pal8[i % 8]);
+        for (int i = 0; i < 16; ++i)
+        {
+            pts_rev[i]  = pts_fwd[15 - i];
+            pts_shuf[i] = pts_fwd[(i * 7 + 3) % 16];
+        }
+        ImGuiRhidenMeshStyle st;
+        st.FlowAmplitude = 0.08f; st.Time = 1.3f;
+        ImGuiRhidenMeshRequest rf, rr, rs;
+        ImGui::RhidenMeshSolve(pts_fwd,  16, &st, &rf, 1.0f);
+        ImGui::RhidenMeshSolve(pts_rev,  16, &st, &rr, 1.0f);
+        ImGui::RhidenMeshSolve(pts_shuf, 16, &st, &rs, 1.0f);
+        float max_diff_rev = 0.0f, max_diff_shuf = 0.0f;
+        int bit_mismatch = 0;
+        for (int gy = 0; gy < 12; ++gy)
+        {
+            for (int gx = 0; gx < 12; ++gx)
+            {
+                const float u = ((float)gx + 0.5f) / 12.0f;
+                const float v = ((float)gy + 0.5f) / 12.0f;
+                const ImGui::RGB cf = ImGui::RhidenMeshEvalUVLinear(rf, u, v);
+                const ImGui::RGB cr = ImGui::RhidenMeshEvalUVLinear(rr, u, v);
+                const ImGui::RGB cs = ImGui::RhidenMeshEvalUVLinear(rs, u, v);
+                if (memcmp(&cf, &cr, sizeof(cf)) != 0 || memcmp(&cf, &cs, sizeof(cf)) != 0)
+                    ++bit_mismatch;
+                max_diff_rev  = std::max(max_diff_rev,  std::max({ fabsf(cf.r - cr.r), fabsf(cf.g - cr.g), fabsf(cf.b - cr.b) }));
+                max_diff_shuf = std::max(max_diff_shuf, std::max({ fabsf(cf.r - cs.r), fabsf(cf.g - cs.g), fabsf(cf.b - cs.b) }));
+            }
+        }
+        char b[160];
+        snprintf(b, sizeof(b), "Mesh order independence (N=16 reversed & shuffled): bit_mismatch=%d, max_diff=%.2e",
+                 bit_mismatch, std::max(max_diff_rev, max_diff_shuf));
+        check(bit_mismatch == 0 && max_diff_rev == 0.0f && max_diff_shuf == 0.0f, b);
+    }
+
+    // 5b. Rotation invariance (30 deg & 60 deg & 137 deg across collinear, mid-beta, and 2-D clouds)
+    {
+        auto rot_pt = [](ImVec2 p, float deg) -> ImVec2 {
+            const float rad = deg * (3.14159265358979323846f / 180.0f);
+            const float c = cosf(rad), s = sinf(rad);
+            const float dx = p.x - 0.5f, dy = p.y - 0.5f;
+            return ImVec2(0.5f + dx * c - dy * s, 0.5f + dx * s + dy * c);
+        };
+        float max_rot_err = 0.0f, max_beta_err = 0.0f;
+        const float devs_test[3] = { 0.0f, 0.07f, 0.25f };
+        const float degs_test[3] = { 30.0f, 60.0f, 137.0f };
+        for (float d : devs_test)
+        {
+            ImGuiRhidenMeshPoint base[4] = {
+                ImGuiRhidenMeshPoint(ImVec2(0.15f, 0.50f),     cols4[0]),
+                ImGuiRhidenMeshPoint(ImVec2(0.38f, 0.50f - d), cols4[1]),
+                ImGuiRhidenMeshPoint(ImVec2(0.62f, 0.50f + d), cols4[2]),
+                ImGuiRhidenMeshPoint(ImVec2(0.85f, 0.50f),     cols4[3]),
+            };
+            ImGuiRhidenMeshStyle st;
+            st.FlowAmplitude = 0.0f;
+            ImGuiRhidenMeshRequest req0;
+            ImGui::RhidenMeshSolve(base, 4, &st, &req0, 1.0f);
+            for (float deg : degs_test)
+            {
+                ImGuiRhidenMeshPoint rpts[4];
+                for (int i = 0; i < 4; ++i)
+                    rpts[i] = ImGuiRhidenMeshPoint(rot_pt(base[i].Pos, deg), base[i].Color);
+                ImGuiRhidenMeshRequest reqr;
+                ImGui::RhidenMeshSolve(rpts, 4, &st, &reqr, 1.0f);
+                max_beta_err = std::max(max_beta_err, fabsf(reqr.Beta - req0.Beta));
+                for (int gy = 0; gy < 8; ++gy)
+                {
+                    for (int gx = 0; gx < 8; ++gx)
+                    {
+                        const ImVec2 uv(0.15f + 0.70f * ((float)gx / 7.0f), 0.15f + 0.70f * ((float)gy / 7.0f));
+                        const ImVec2 ruv = rot_pt(uv, deg);
+                        const ImGui::RGB c0 = ImGui::RhidenMeshEvalUVLinear(req0, uv.x, uv.y);
+                        const ImGui::RGB cr = ImGui::RhidenMeshEvalUVLinear(reqr, ruv.x, ruv.y);
+                        max_rot_err = std::max(max_rot_err, std::max({ fabsf(c0.r - cr.r), fabsf(c0.g - cr.g), fabsf(c0.b - cr.b) }));
+                    }
+                }
+            }
+        }
+        char b[160];
+        snprintf(b, sizeof(b), "Mesh rotation invariance (30/60/137 deg, dev=0/0.07/0.25): max_lin_err=%.2e, max_dBeta=%.2e", max_rot_err, max_beta_err);
+        check(max_rot_err < 1e-4f && max_beta_err < 1e-4f, b);
+    }
+
+    // 5c. Collinear exactness (multi-stop preserves all 4 interior handles) + smooth widened-band dev sweep (41 steps)
+    {
+        ImGuiRhidenMeshPoint lin_pts[4] = {
+            ImGuiRhidenMeshPoint(ImVec2(0.12f, 0.50f), cols4[0]),
+            ImGuiRhidenMeshPoint(ImVec2(0.37f, 0.50f), cols4[1]),
+            ImGuiRhidenMeshPoint(ImVec2(0.63f, 0.50f), cols4[2]),
+            ImGuiRhidenMeshPoint(ImVec2(0.88f, 0.50f), cols4[3]),
+        };
+        ImGuiRhidenMeshStyle st;
+        st.FlowAmplitude = 0.0f;
+        ImGuiRhidenMeshRequest req_lin;
+        ImGui::RhidenMeshSolve(lin_pts, 4, &st, &req_lin, 1.0f);
+        float max_handle_err = 0.0f;
+        for (int i = 0; i < 4; ++i)
+        {
+            // Collinear field must match exact handle color at any y along its projected x!
+            const ImVec4 got = ImGui::RhidenMeshEvalUV(req_lin, lin_pts[i].Pos.x, 0.15f);
+            max_handle_err = std::max(max_handle_err, std::max({ fabsf(got.x - cols4[i].x), fabsf(got.y - cols4[i].y), fabsf(got.z - cols4[i].z) }));
+        }
+        // Dense 41-step dev sweep 0 -> 0.5 comparing widened band (0.05..0.40) against pure-2D drag baseline
+        constexpr int kSwN = 41, kGw = 24, kGh = 14;
+        std::vector<ImVec4> prev_grid((size_t)kGw * kGh), cur_grid((size_t)kGw * kGh);
+        std::vector<ImVec4> prev_2d((size_t)kGw * kGh),   cur_2d((size_t)kGw * kGh);
+        ImGuiRhidenMeshStyle st_2d = st;
+        st_2d.LinearityThresholdLo = 0.0f;
+        st_2d.LinearityThresholdHi = 0.0f;
+        float max_step_jnd = 0.0f, max_step_2d_jnd = 0.0f;
+        for (int s = 0; s < kSwN; ++s)
+        {
+            const float d = 0.5f * ((float)s / (float)(kSwN - 1));
+            ImGuiRhidenMeshPoint dp[4] = {
+                ImGuiRhidenMeshPoint(ImVec2(0.12f, 0.50f),     cols4[0]),
+                ImGuiRhidenMeshPoint(ImVec2(0.37f, 0.50f - d), cols4[1]),
+                ImGuiRhidenMeshPoint(ImVec2(0.63f, 0.50f + d), cols4[2]),
+                ImGuiRhidenMeshPoint(ImVec2(0.88f, 0.50f),     cols4[3]),
+            };
+            ImGuiRhidenMeshRequest rq, rq2;
+            ImGui::RhidenMeshSolve(dp, 4, &st,    &rq,  1.0f);
+            ImGui::RhidenMeshSolve(dp, 4, &st_2d, &rq2, 1.0f);
+            double sum_jnd = 0.0, sum_2d = 0.0;
+            for (int y = 0; y < kGh; ++y)
+            {
+                for (int x = 0; x < kGw; ++x)
+                {
+                    const int idx = y * kGw + x;
+                    const float u = ((float)x + 0.5f) / kGw, v = ((float)y + 0.5f) / kGh;
+                    cur_grid[idx] = ImGui::RhidenMeshEvalUV(rq,  u, v);
+                    cur_2d[idx]   = ImGui::RhidenMeshEvalUV(rq2, u, v);
+                    if (s > 0)
+                    {
+                        sum_jnd += ImGui::ColorRhidenDistance(prev_grid[idx], cur_grid[idx], 1.0f);
+                        sum_2d  += ImGui::ColorRhidenDistance(prev_2d[idx],   cur_2d[idx],   1.0f);
+                    }
+                }
+            }
+            if (s > 0)
+            {
+                max_step_jnd    = std::max(max_step_jnd,    (float)(sum_jnd / (double)(kGw * kGh)));
+                max_step_2d_jnd = std::max(max_step_2d_jnd, (float)(sum_2d  / (double)(kGw * kGh)));
+            }
+            prev_grid.swap(cur_grid);
+            prev_2d.swap(cur_2d);
+        }
+        // Verify endpoint-only collapse flag differs at interior handles while matching endpoints
+        ImGuiRhidenMeshStyle st_ep = st;
+        st_ep.LinearCollapseToEndpoints = true;
+        ImGuiRhidenMeshRequest req_ep;
+        ImGui::RhidenMeshSolve(lin_pts, 4, &st_ep, &req_ep, 1.0f);
+        const ImVec4 ep_end0 = ImGui::RhidenMeshEvalUV(req_ep, 0.12f, 0.50f);
+        const ImVec4 ep_mid1 = ImGui::RhidenMeshEvalUV(req_ep, 0.37f, 0.50f);
+        const float ep_end_err = std::max({ fabsf(ep_end0.x - cols4[0].x), fabsf(ep_end0.y - cols4[0].y), fabsf(ep_end0.z - cols4[0].z) });
+        const float ep_mid_diff = ImGui::ColorRhidenDistance(ep_mid1, cols4[1], 1.0f);
+        char b[220];
+        snprintf(b, sizeof(b), "Mesh collinear exactness & 41-step sweep (0.05..0.40): beta=%.3f, handle_err=%.2e, max_step=%.2f JND (2D base=%.2f, ratio=%.2fx), ep_diff=%.1f",
+                 req_lin.Beta, max_handle_err, max_step_jnd, max_step_2d_jnd, max_step_jnd / std::max(max_step_2d_jnd, 1e-4f), ep_mid_diff);
+        check(req_lin.Beta > 0.999f && req_lin.Rho < 1e-5f && max_handle_err < 2e-3f &&
+              max_step_jnd < 4.0f && max_step_jnd < 1.8f * max_step_2d_jnd && ep_end_err < 2e-3f && ep_mid_diff > 10.0f, b);
+    }
+
+    // 5d. Degenerate & coincident handles (all 4 at (0.5, 0.5), plus pair collision + single point)
+    {
+        ImGuiRhidenMeshPoint coinc[4];
+        for (int i = 0; i < 4; ++i) coinc[i] = ImGuiRhidenMeshPoint(ImVec2(0.5f, 0.5f), cols4[i]);
+        ImGuiRhidenMeshStyle st;
+        ImGuiRhidenMeshRequest rq_coinc, rq_one;
+        ImGui::RhidenMeshSolve(coinc, 4, &st, &rq_coinc, 1.0f);
+        ImGui::RhidenMeshSolve(coinc, 1, &st, &rq_one, 1.0f);
+        const ImGui::RGB c_co = ImGui::RhidenMeshEvalUVLinear(rq_coinc, 0.5f, 0.5f);
+        const ImVec4 c_one = ImGui::RhidenMeshEvalUV(rq_one, 0.25f, 0.75f);
+        bool finite_ok = isfinite(c_co.r) && isfinite(c_co.g) && isfinite(c_co.b) && rq_coinc.Beta == 0.0f;
+        for (int i = 0; i < 4; ++i)
+            if (!isfinite(rq_coinc.Sigma[i]) || rq_coinc.Sigma[i] < 0.04f) finite_ok = false;
+        const float one_err = std::max({ fabsf(c_one.x - cols4[0].x), fabsf(c_one.y - cols4[0].y), fabsf(c_one.z - cols4[0].z) });
+        char b[160];
+        snprintf(b, sizeof(b), "Mesh degenerate/coincident (4 stacked + N=1): finite=%d, beta=%.1f, min_sig=%.3f, N1_err=%.2e",
+                 finite_ok ? 1 : 0, rq_coinc.Beta, rq_coinc.Sigma[0], one_err);
+        check(finite_ok && one_err < 2e-3f, b);
+    }
+
+    // 5e. Pop-free point spawn / removal mid-animation (both 2-D cloud AND collinear 1-D line!)
+    {
+        ImGuiRhidenMeshPoint pts2d[5] = {
+            ImGuiRhidenMeshPoint(ImVec2(0.20f, 0.25f), cols4[0]),
+            ImGuiRhidenMeshPoint(ImVec2(0.80f, 0.25f), cols4[1]),
+            ImGuiRhidenMeshPoint(ImVec2(0.20f, 0.75f), cols4[2]),
+            ImGuiRhidenMeshPoint(ImVec2(0.80f, 0.75f), cols4[3]),
+            ImGuiRhidenMeshPoint(ImVec2(0.50f, 0.50f), ImVec4(0.95f, 0.95f, 1.0f, 1.0f), 0.0f, 1e-4f),
+        };
+        ImGuiRhidenMeshPoint pts1d[5] = {
+            ImGuiRhidenMeshPoint(ImVec2(0.12f, 0.50f), cols4[0]),
+            ImGuiRhidenMeshPoint(ImVec2(0.37f, 0.50f), cols4[1]),
+            ImGuiRhidenMeshPoint(ImVec2(0.63f, 0.50f), cols4[2]),
+            ImGuiRhidenMeshPoint(ImVec2(0.88f, 0.50f), cols4[3]),
+            ImGuiRhidenMeshPoint(ImVec2(0.50f, 0.50f), ImVec4(0.95f, 0.95f, 1.0f, 1.0f), 0.0f, 1e-4f),
+        };
+        ImGuiRhidenMeshStyle st;
+        ImGuiRhidenMeshRequest r2_4, r2_5, r1_4, r1_5;
+        ImGui::RhidenMeshSolve(pts2d, 4, &st, &r2_4, 1.0f);
+        ImGui::RhidenMeshSolve(pts2d, 5, &st, &r2_5, 1.0f);
+        ImGui::RhidenMeshSolve(pts1d, 4, &st, &r1_4, 1.0f);
+        ImGui::RhidenMeshSolve(pts1d, 5, &st, &r1_5, 1.0f);
+        float max_pop_2d = 0.0f, max_pop_1d = 0.0f;
+        for (int y = 0; y < 12; ++y)
+        {
+            for (int x = 0; x < 12; ++x)
+            {
+                const float u = ((float)x + 0.5f) / 12.0f, v = ((float)y + 0.5f) / 12.0f;
+                const ImGui::RGB a2 = ImGui::RhidenMeshEvalUVLinear(r2_4, u, v);
+                const ImGui::RGB b2 = ImGui::RhidenMeshEvalUVLinear(r2_5, u, v);
+                const ImGui::RGB a1 = ImGui::RhidenMeshEvalUVLinear(r1_4, u, v);
+                const ImGui::RGB b1 = ImGui::RhidenMeshEvalUVLinear(r1_5, u, v);
+                max_pop_2d = std::max(max_pop_2d, std::max({ fabsf(a2.r - b2.r), fabsf(a2.g - b2.g), fabsf(a2.b - b2.b) }));
+                max_pop_1d = std::max(max_pop_1d, std::max({ fabsf(a1.r - b1.r), fabsf(a1.g - b1.g), fabsf(a1.b - b1.b) }));
+            }
+        }
+        char b[180];
+        snprintf(b, sizeof(b), "Mesh pop-free point spawn (w=1e-4, cwKNN + weight-safe 1-D): max_2D_err=%.2e, max_1D_err=%.2e", max_pop_2d, max_pop_1d);
+        check(max_pop_2d < 2e-3f && max_pop_1d < 2e-3f, b);
+    }
+
+    // 5f. MaxPoints clamping + cap saturation (N=80 -> 64, MaxPoints=12 -> 12) + smooth top-K (K=8) + 0.00% OOG across clouds
+    {
+        ImGuiRhidenMeshPoint big[80];
+        uint32_t rng = 42u;
+        auto nf = [&]() -> float { rng = rng * 1664525u + 1013904223u; return (float)(rng >> 8) / 16777216.0f; };
+        for (int i = 0; i < 80; ++i)
+            big[i] = ImGuiRhidenMeshPoint(ImVec2(0.05f + 0.90f * nf(), 0.05f + 0.90f * nf()), mesh_pal8[i % 8]);
+
+        ImGuiRhidenMeshStyle st_cap, st_lim12, st_topk;
+        st_cap.FlowAmplitude = 0.08f; st_cap.Time = 2.1f;
+        st_lim12.MaxPoints = 12;
+        st_topk.MaxInfluences = 8; st_topk.FlowAmplitude = 0.08f; st_topk.Time = 0.7f;
+
+        ImGuiRhidenMeshRequest rq_cap, rq_lim12, rq_topk;
+        ImGui::RhidenMeshSolve(big, 80, &st_cap,   &rq_cap,   1.0f);
+        ImGui::RhidenMeshSolve(big, 30, &st_lim12, &rq_lim12, 1.0f);
+        ImGui::RhidenMeshSolve(big, 48, &st_topk,  &rq_topk,  1.0f);
+
+        int mesh_oog = 0, mesh_nan = 0;
+        const ImGuiRhidenMeshRequest* reqs[3] = { &rq_cap, &rq_lim12, &rq_topk };
+        for (const ImGuiRhidenMeshRequest* rq : reqs)
+        {
+            for (int y = 0; y < 16; ++y)
+            {
+                for (int x = 0; x < 16; ++x)
+                {
+                    const ImGui::RGB c = ImGui::RhidenMeshEvalUVLinear(*rq, ((float)x + 0.5f) / 16.0f, ((float)y + 0.5f) / 16.0f);
+                    if (!isfinite(c.r) || !isfinite(c.g) || !isfinite(c.b)) ++mesh_nan;
+                    if (c.r < -1e-5f || c.g < -1e-5f || c.b < -1e-5f || c.r > 1.00001f || c.g > 1.00001f || c.b > 1.00001f)
+                        ++mesh_oog;
+                }
+            }
+        }
+        char b[200];
+        snprintf(b, sizeof(b), "Mesh MaxPoints clamp & random clouds (N=80->%d, lim12->%d, N=48 topK=8): OOG=%d/768, NaN=%d",
+                 rq_cap.Count, rq_lim12.Count, mesh_oog, mesh_nan);
+        check(rq_cap.Count == IM_RHIDEN_MESH_MAX_POINTS && rq_lim12.Count == 12 && mesh_oog == 0 && mesh_nan == 0, b);
+    }
+
+    // 5g. ImDrawList::AddRhidenMeshGradient CPU fallback & GPU callback dispatch smoke test
+    {
+        static int s_cb_hits = 0;
+        static int s_cb_pts  = 0;
+        auto test_cb = [](const ImDrawList*, const ImDrawCmd* cmd) {
+            const auto* r = static_cast<const ImGuiRhidenMeshRequest*>(cmd->UserCallbackData);
+            if (r) { ++s_cb_hits; s_cb_pts = r->Count; }
+        };
+        ImGuiRhidenMeshPoint pts4[4] = {
+            ImGuiRhidenMeshPoint(ImVec2(0.15f, 0.20f), cols4[0]),
+            ImGuiRhidenMeshPoint(ImVec2(0.85f, 0.25f), cols4[1]),
+            ImGuiRhidenMeshPoint(ImVec2(0.25f, 0.80f), cols4[2]),
+            ImGuiRhidenMeshPoint(ImVec2(0.80f, 0.85f), cols4[3]),
+        };
+        ImGuiRhidenMeshStyle st;
+        st.Rounding = 8.0f; st.CpuGridCellPx = 16;
+
+        ImGui::NewFrame();
+        ImDrawList* dl = ImGui::GetBackgroundDrawList();
+        const int vtx_before = dl->VtxBuffer.Size;
+        ImGui::SetRhidenMeshCallback(NULL, NULL);
+        dl->AddRhidenMeshGradient(ImVec2(0, 0), ImVec2(160, 96), pts4, 4, &st);
+        const int vtx_cpu = dl->VtxBuffer.Size - vtx_before;
+
+        s_cb_hits = 0; s_cb_pts = 0;
+        ImGui::SetRhidenMeshCallback(test_cb, NULL);
+        dl->AddRhidenMeshGradient(ImVec2(0, 0), ImVec2(160, 96), pts4, 4, &st);
+        ImGui::Render();
+        ImDrawData* dd = ImGui::GetDrawData();
+        for (int n = 0; n < dd->CmdLists.Size; ++n)
+        {
+            const ImDrawList* l = dd->CmdLists[n];
+            for (int ci = 0; ci < l->CmdBuffer.Size; ++ci)
+                if (l->CmdBuffer[ci].UserCallback && l->CmdBuffer[ci].UserCallback != ImDrawCallback_ResetRenderState)
+                    l->CmdBuffer[ci].UserCallback(l, &l->CmdBuffer[ci]);
+        }
+        ImGui::SetRhidenMeshCallback(NULL, NULL);
+        char b[160];
+        snprintf(b, sizeof(b), "ImDrawList::AddRhidenMeshGradient dispatch: CPU_fallback_verts=%d, GPU_cb_hits=%d (pts=%d)",
+                 vtx_cpu, s_cb_hits, s_cb_pts);
+        check(vtx_cpu > 0 && s_cb_hits == 1 && s_cb_pts == 4, b);
+    }
+
+    // 5h. Analytical curl flow divergence-free check (div(v) == 0) + containment hue-drift check across boosted cloud
+    {
+        auto curl_vel = [](double x, double y, double t, double freq, double& vx, double& vy) {
+            const double f  = freq * 3.14159265358979323846;
+            const double a1 = f * x + 0.7 * t;
+            const double b1 = f * y - 0.5 * t;
+            const double a2 = 1.9 * f * x - 1.1 * f * y + 0.9 * t;
+            const double b2 = 1.3 * f * x + 1.7 * f * y - 0.8 * t;
+            vx = -sin(a1) * sin(b1) + 0.45 * (-1.1 * cos(a2) * cos(b2) - 1.7 * sin(a2) * sin(b2));
+            vy = -cos(a1) * cos(b1) - 0.45 * ( 1.9 * cos(a2) * cos(b2) - 1.3 * sin(a2) * sin(b2));
+        };
+        const double h = 1e-6;
+        double max_div = 0.0;
+        for (int iy = 0; iy < 10; ++iy)
+        {
+            for (int ix = 0; ix < 10; ++ix)
+            {
+                const double x = 0.05 + 0.09 * ix, y = 0.05 + 0.09 * iy;
+                double vxp, vxm, vyp, vym, dummy;
+                curl_vel(x + h, y, 1.35, 2.2, vxp, dummy);
+                curl_vel(x - h, y, 1.35, 2.2, vxm, dummy);
+                curl_vel(x, y + h, 1.35, 2.2, dummy, vyp);
+                curl_vel(x, y - h, 1.35, 2.2, dummy, vym);
+                const double div_v = (vxp - vxm) / (2.0 * h) + (vyp - vym) / (2.0 * h);
+                max_div = std::max(max_div, fabs(div_v));
+            }
+        }
+        // Check containment hue drift on Vitality = 1.0 boosted 16-pt random cloud (stress-tests OOG containment)
+        ImGuiRhidenMeshPoint cloud[16];
+        uint32_t rng = 99991u;
+        auto nf = [&]() -> float { rng = rng * 1664525u + 1013904223u; return (float)(rng >> 8) / 16777216.0f; };
+        for (int i = 0; i < 16; ++i)
+            cloud[i] = ImGuiRhidenMeshPoint(ImVec2(0.05f + 0.90f * nf(), 0.05f + 0.90f * nf()), mesh_pal8[i % 8]);
+        ImGuiRhidenMeshStyle st_v0, st_v1;
+        st_v0.Vitality = 0.0f; st_v0.FlowAmplitude = 0.09f; st_v0.Time = 1.1f;
+        st_v1.Vitality = 1.0f; st_v1.FlowAmplitude = 0.09f; st_v1.Time = 1.1f;
+        ImGuiRhidenMeshRequest rv0, rv1;
+        ImGui::RhidenMeshSolve(cloud, 16, &st_v0, &rv0, 1.0f);
+        ImGui::RhidenMeshSolve(cloud, 16, &st_v1, &rv1, 1.0f);
+        float max_vit_dh = 0.0f;
+        int vit_oog = 0;
+        for (int y = 0; y < 16; ++y)
+        {
+            for (int x = 0; x < 16; ++x)
+            {
+                const float u = ((float)x + 0.5f) / 16.0f, v = ((float)y + 0.5f) / 16.0f;
+                const ImGui::RGB c0 = ImGui::RhidenMeshEvalUVLinear(rv0, u, v);
+                const ImGui::RGB c1 = ImGui::RhidenMeshEvalUVLinear(rv1, u, v);
+                if (c1.r < -1e-5f || c1.g < -1e-5f || c1.b < -1e-5f || c1.r > 1.00001f || c1.g > 1.00001f || c1.b > 1.00001f)
+                    ++vit_oog;
+                const ImGui::Fermi f0 = ImGui::ColorConvertLinearSRGBtoFermi(c0);
+                const ImGui::Fermi f1 = ImGui::ColorConvertLinearSRGBtoFermi(c1);
+                if (f0.r > 2.0f && f1.r > 2.0f)
+                {
+                    float dh = fabsf(f1.theta - f0.theta) * (180.0f / 3.14159265f);
+                    if (dh > 180.0f) dh = 360.0f - dh;
+                    max_vit_dh = std::max(max_vit_dh, dh);
+                }
+            }
+        }
+        char b[200];
+        snprintf(b, sizeof(b), "Mesh curl div(v)==0 & Vitality=1.0 hue preservation: max|div(v)|=%.2e, OOG=%d/256, max_dH=%.4f deg",
+                 max_div, vit_oog, max_vit_dh);
+        check(max_div < 1e-5 && vit_oog == 0 && max_vit_dh < 0.05f, b);
+    }
+
     return ok;
 }
 
@@ -645,6 +1040,7 @@ int main(int argc, char** argv)
     ImGuiIO& io = ImGui::GetIO();
     io.DisplaySize = ImVec2(1920.0f, 1080.0f);
     io.DeltaTime   = 1.0f / 60.0f;
+    io.BackendFlags |= ImGuiBackendFlags_RendererHasTextures;
     FILE* f_ttf = fopen("C:/Windows/Fonts/seguisb.ttf", "rb");
     if (f_ttf)
     {

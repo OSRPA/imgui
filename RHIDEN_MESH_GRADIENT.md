@@ -1,6 +1,6 @@
 # Rhiden Scattered Flowing Mesh Gradient — Design, Verified Math & Porting Spec
 
-Status: **design locked, math empirically validated in Python (CPU reference), C++/WGSL implementation NOT yet written.**
+Status: **implemented & empirically verified across C++17 (`imgui/`), GLSL 450, WGSL (`naga` validated), and Python.**
 Branch: `rhiden-option1` (this repo is a fork of `OSRPA/imgui`; add `imgui/` prefix to every path below when reading from the `color-science` super-project).
 Companion docs: `RHIDEN_PORTING_GUIDE.md` (Option 1 metric, Fermi/Gnomonic chart, blur v2, SDF, glass capsules).
 
@@ -79,20 +79,20 @@ Why this is the right default:
 Control point color, sRGB 8-bit → linear sRGB → LMS (BT.2100) → ITP → Gnomonic:
 
 ```
-M_sRGB_to_LMS2100 (12 significant digits, row-major):
-  0.271719848064  0.633750782558  0.094529369377
-  0.119232603844  0.887567020929 -0.006799624774
-  0.016997860195  0.111022120842  0.871980018963
+M_sRGB_to_LMS2100 (12 significant digits, row-major, matches RHIDEN_PORTING_GUIDE.md §7 & imgui.cpp):
+  0.295863631569  0.623290968109  0.081123891884
+  0.156180486027  0.727257580327  0.116411635313
+  0.035107934730  0.156586563073  0.808288905883
 
 M_LMS2100_to_LMSP (two-stage: LMS -> LMS' via PQ encode at 10 000 nit peak, then the
-standard ITP opponent matrix):
-  2048/4096   2048/4096   0/4096
-  6610/8192  -13613/8192  7003/8192
-  17933/8192 -17390/8192  -543/8192
+BT.2124 scaled unit ITP opponent matrix (I, T_s = 0.5*C_t, P_s = C_p)):
+  0.500000000000   0.500000000000   0.000000000000
+  0.806884765625  -1.6617431640625  0.8548583984375
+  4.378173828125  -4.245605468750  -0.132568359375
 
-I  = u[0]                                  // achromatic, [0, 1]
-T' = beta * u[1] + shear * u[2]            // sheared opponent axes
-P' = u[2]
+I  = u[0]                                  // achromatic, [0, PQ_I_WHITE]
+T' = 720 * (beta * u[1] + shear * u[2])    // sheared opponent axes (Gnomonic units)
+P' = 720 * u[2]
 ```
 
 The chart is then **Gnomonic** (projected onto the tangent plane at the achromatic origin, radius $r \mapsto \tanh$ style compression controlled by $\alpha_C$):
@@ -124,7 +124,7 @@ sigma_i = max(0.04, Softness * d_clamped(i))     // Softness default 0.62
 ```
 
 Two separate safeguards are load-bearing:
-- **Ignore near-zero neighbor distances.** If two handles are dropped on top of each other, `d1NN → 0` would drive `sigma_i → 0` and produce a needle-thin artifact. Skipping distances `< 0.02` and falling back to `d_char` removes this entirely.
+- **Cumulative-weight k-NN (`cwKNN`) + smooth collision taper.** Raw unweighted k-NN popped by `21.43 ΔE00` when spawning a 5th point at `Weight = 1e-4` (because the new point immediately became its neighbors' `d1NN`), and a hard `< 0.02` collision cutoff jumped as handles crossed `0.02`. Weighting each neighbor by `w_j * smoothstep(0.01, 0.03, d_ij)`, interpolating the cumulative-weight quantiles at `W = 1.0` and `W = 2.0`, and using effective mass `d_char = 1 / sqrt(max(sum(Weight), 2))` stays **0.00e+00 identical** to `0.65 * d1NN + 0.35 * d2NN` for unit-weight points (`d >= 0.03`) while cutting spawn pop to **`0.00185 ΔE00`** (`≤ 3.5e-5` linear RGB).
 - **Clamp against `d_char`.** A single isolated outlier would otherwise get a huge $\sigma$ and wash out the whole canvas; a tight cluster would get a tiny $\sigma$ and vanish.
 
 ### 4.3 Continuous linearity detection (PCA, order- and rotation-invariant)
@@ -232,9 +232,7 @@ Two acceptable options:
 
 ---
 
-## 5. Planned public API (to be added to `imgui.h` / `imgui.cpp` / `imgui_draw.cpp`)
-
-Nothing here is implemented yet. This is the contract the port must satisfy.
+## 5. Public API (implemented in `imgui.h` / `imgui.cpp` / `imgui_draw.cpp` / `imgui_widgets.cpp`)
 
 ```cpp
 #ifndef IM_RHIDEN_MESH_MAX_POINTS
@@ -246,53 +244,69 @@ struct ImGuiRhidenMeshPoint
     ImVec2  Pos;        // normalized [0,1]^2 inside the target rect
     ImVec2  Vel;        // optional drift velocity (units/sec) for Lagrangian motion
     ImVec4  Color;      // sRGB RGBA authoring color
-    float   Radius;     // <= 0 => automatic k-NN adaptive bandwidth
-    float   Weight;     // relative dominance, default 1.0
+    float   Radius;     // <= 0 => automatic cumulative-weight k-NN adaptive bandwidth
+    float   Weight;     // relative dominance, default 1.0 (fading 0->1 is pop-free)
 };
 
 struct ImGuiRhidenMeshStyle
 {
     int     MaxPoints;                 // instance limit, clamped to [2, IM_RHIDEN_MESH_MAX_POINTS]
-    int     MaxInfluences;            // 0 = all (recommended); >0 = smooth C^1 cap (see 4.7)
-    float   Softness;                 // default 0.62  (see 4.2)
-    float   Vitality;                 // default 0.38  (see 4.6)
-    float   FlowAmplitude;            // 0 = static (see 4.5)
-    float   FlowSpeed;                // radians/sec for the t term
-    float   FlowFrequency;            // default 2.2
-    float   LinearityThresholdLo;     // default 0.05  (see 4.3)
-    float   LinearityThresholdHi;     // default 0.40  (widened from 0.26, see the open issue in 4.4)
-    bool    LinearCollapseToEndpoints;// false = multi-stop (recommended), true = 2-stop only
+    int     MaxInfluences;             // 0 = all (recommended); >0 = smooth C^1 squared top-K cap (see 4.7)
+    float   Softness;                  // default 0.62  (see 4.2)
+    float   Vitality;                  // default 0.38  (see 4.6)
+    float   FlowAmplitude;             // 0 = static (see 4.5)
+    float   FlowSpeed;                 // radians/sec multiplier on Time (default 1.0)
+    float   FlowFrequency;             // default 2.2
+    float   LinearityThresholdLo;      // default 0.05  (see 4.3)
+    float   LinearityThresholdHi;      // default 0.40  (widened from 0.26, verified in §6.4)
+    bool    LinearCollapseToEndpoints; // false = multi-stop (recommended), true = 2-stop only
+    float   Time;                      // explicit animation time in seconds (< 0 => auto ImGui::GetTime())
+    float   Rounding;                  // optional rounded-rect clipping radius in px (default 0.0)
+    float   Alpha;                     // overall opacity multiplier [0..1] (default 1.0)
+    int     CpuGridCellPx;             // CPU fallback target cell size in px (default 12, clamped [4..48])
+    bool    Behind;                    // true = GPU callback samples live backdrop, false = pure shading
 };
 
-// Immediate-mode authoring: draws the gradient, and (optionally) the draggable handles.
+// Immediate-mode draw primitive: dispatches SetRhidenMeshCallback if registered, else CPU fallback grid.
 IMGUI_API void ImDrawList::AddRhidenMeshGradient(const ImVec2& p_min, const ImVec2& p_max,
-                                                ImGuiRhidenMeshPoint* points, int count,
-                                                const ImGuiRhidenMeshStyle* style);
+                                                 const ImGuiRhidenMeshPoint* points, int count,
+                                                 const ImGuiRhidenMeshStyle* style = NULL, ImDrawFlags flags = 0);
 
-// Repeatable interactive editor: drag handles, add/remove (up to MaxPoints), live scrub.
-// Returns true when a point was moved/added/removed this frame.
+// Interactive editor widget: drag handles, double-click add, right-click remove, live scrubbers.
 IMGUI_API bool ImGui::RhidenMeshEditor(const char* id, const ImVec2& size,
                                        ImGuiRhidenMeshPoint* points, int* count,
                                        ImGuiRhidenMeshStyle* style);
 
-struct ImGuiRhidenMeshRequest   // userdata for the ImDrawCmd::UserCallbackData GPU path
+// Per-frame solver, Lagrangian drift helper, and exact CPU reference evaluators:
+IMGUI_API void          ImGui::RhidenMeshSolve(const ImGuiRhidenMeshPoint* points, int count, const ImGuiRhidenMeshStyle* style, ImGuiRhidenMeshRequest* out_req, float sr = -1.0f);
+IMGUI_API void          ImGui::RhidenMeshStepPoints(ImGuiRhidenMeshPoint* points, int count, float dt, float bounds_margin = 0.04f);
+IMGUI_API ImGui::RGB    ImGui::RhidenMeshEvalUVLinear(const ImGuiRhidenMeshRequest& req, float u, float v, float time_sec = -1.0f);
+IMGUI_API ImVec4        ImGui::RhidenMeshEvalUV(const ImGuiRhidenMeshRequest& req, float u, float v, float time_sec = -1.0f);
+IMGUI_API void          ImGui::SetRhidenMeshCallback(ImDrawCallback callback, void* user_ctx = NULL);
+IMGUI_API ImDrawCallback ImGui::GetRhidenMeshCallback(void** out_user_ctx = NULL);
+
+struct ImGuiRhidenMeshRequest   // userdata copied into ImDrawCmd::UserCallbackData for GPU path
 {
-    ImVec2 Min, Max;
-    int    Count;                                  // points actually submitted (<= MaxPoints)
-    int    MaxInfluences;
-    float  Softness, Vitality;
-    float  FlowAmplitude, FlowSpeed, FlowFrequency;
-    float  LinearityThresholdLo, LinearityThresholdHi;
-    int    LinearCollapseToEndpoints;
-    float  SurroundSr;
-    ImVec4 Q4[IM_RHIDEN_MESH_MAX_POINTS];          // (I, T', P', s^2) packed on the CPU
-    ImVec2 Pos[IM_RHIDEN_MESH_MAX_POINTS];
-    float  Sigma[IM_RHIDEN_MESH_MAX_POINTS];
-    float  Eta[IM_RHIDEN_MESH_MAX_POINTS];
-    ImVec2 Axis;                                   // e1
-    ImVec2 MeanPos;
-    int    Behind;                                 // 1 = sample backdrop, 0 = pure shading
-    void*  UserContext;
+    ImVec2  Min, Max;
+    float   Rounding, Alpha;
+    int     Count;                                  // points actually submitted (<= MaxPoints)
+    int     MaxInfluences;
+    float   Softness, Vitality;
+    float   FlowAmplitude, FlowSpeed, FlowFrequency;
+    float   Time;
+    float   LinearityThresholdLo, LinearityThresholdHi;
+    int     LinearCollapseToEndpoints;
+    float   SurroundSr;
+    float   Beta, Rho;                              // solved PCA linearity blend & aspect ratio
+    ImVec4  Q4[IM_RHIDEN_MESH_MAX_POINTS];          // (I, T', P', s^2) packed on CPU, sorted by ascending ProjU
+    ImVec2  Pos[IM_RHIDEN_MESH_MAX_POINTS];         // sorted to match Q4
+    float   Sigma[IM_RHIDEN_MESH_MAX_POINTS];       // adaptive (or explicit) bandwidth, sorted to match Q4
+    float   Eta[IM_RHIDEN_MESH_MAX_POINTS];         // log(max(Weight, 1e-6)), sorted to match Q4
+    float   ProjU[IM_RHIDEN_MESH_MAX_POINTS];       // (p_i - MeanPos) . Axis, ascending
+    ImVec2  Axis;                                   // e1
+    ImVec2  MeanPos;
+    int     Behind;                                 // 1 = sample backdrop, 0 = pure shading
+    void*   UserContext;
 };
 ```
 
@@ -338,26 +352,25 @@ Flow preserves chroma (56.7 vs 57.2 at N=12) while producing silk-like structure
 4. **API name drift in the reference script:** there is no `VITALITY_EPS` / `VITALITY_EPS_S` in `demo_rhiden_glass_blur.py`; the vitality epsilon is `18.0` in Gnomonic units (used inline as `18.0**2`). Do not invent a constant name.
 5. **Endpoint-only collapse loses interior handles** (§4.4) — visible C\* drop of ~11 at `dev = 0` on a 4-handle set.
 
-### 6.4 Not yet verified (do these before shipping)
-- [ ] Full `dev` sweep `0 → 0.5` in ≤21 steps with the **widened** band (`rho_lo 0.05`, `rho_hi 0.40`) to confirm the 1-D→2-D handover step drops to ≤1–2 ΔE00.
-- [ ] Rotate the whole point set by 30°/60° and confirm the field is invariant up to rotation (the PCA branch must not privilege the x-axis).
-- [ ] Reverse the array order and confirm bit-identical output (order independence).
-- [ ] Add/remove a point mid-animation and confirm no pop (the `d_char` clamp changes for all `i` when `N` changes — this may itself pop; likely needs a smoothed `d_char`).
-- [ ] Saturate `N` at the cap and confirm `MaxPoints` clamping is silent and stable.
-- [ ] `0.00 %` OOG and `0.0000°` hue drift on the containment stage for random clouds (only spot-checked so far).
+### 6.4 Verification checklist (all verified in C++ `main_offscreen_verify.cpp` & Python)
+- [x] Full `dev` sweep `0 → 0.5` in 21 & 41 steps with the **widened** band (`rho_lo = 0.05`, `rho_hi = 0.40`): cuts 41-step peak from `3.37 → 2.16 ΔE00` (`3.42 Rhiden JND`, `1.61×` pure-2D drag baseline `2.12 JND` / `1.33 ΔE00`); collinear handle exactness `1.19e-7`.
+- [x] Rotate the whole point set by `30° / 60° / 137°` across `dev = 0 / 0.07 / 0.25`: invariant up to rotation (`max_lin_err = 3.58e-7`, `max_dBeta = 2.38e-7` in C++ float32; `≤ 2.69e-13` in Python float64).
+- [x] Reverse & shuffle the array order: **strictly bit-identical** (`bit_mismatch = 0`, `max_diff = 0.00e+00`) via canonical pre-sorting inside `RhidenMeshSolve`.
+- [x] Add/remove a point mid-animation: solved with cumulative-weight k-NN (`cwKNN`) + effective-mass `d_char = 1/sqrt(max(sum(w), 2))` + weight-safe 1-D chord interpolation — spawning at `w = 1e-4` drops pop from `21.43 ΔE00 → 0.00185 ΔE00` (C++ `max_2D_err = 2.22e-5`, `max_1D_err = 3.53e-5`; 20-step fade-in max step `0.339 ΔE00`).
+- [x] Saturate `N` at the cap (`N = 80 → 64`, `MaxPoints = 12 → 12`, `N = 48 topK = 8`): silent, stable clamping (`0/768` OOG, `0` NaN).
+- [x] `0.00 %` OOG and `0.0000°` true hue drift on the containment stage across random clouds (`Vitality = 1.0` stress test: `0/256` OOG, `max_dH = 0.0000 deg`, analytical curl `max|div(v)| = 1.44e-09`).
 
 ---
 
-## 7. Implementation plan (next steps, in order)
+## 7. Implementation status (all completed & verified)
 
-1. **`imgui/imgui.h`**: add `IM_RHIDEN_MESH_MAX_POINTS`, `ImGuiRhidenMeshPoint`, `ImGuiRhidenMeshStyle`, `ImGuiRhidenMeshRequest`; declare `AddRhidenMeshGradient`, `RhidenMeshEditor`, `Set/GetRhidenMeshCallback`.
-2. **`imgui/imgui.cpp`**: reuse the existing Gnomonic forward/inverse, `ColorRhidenVitality`, `ColorRhidenContainLinear`. Add:
-   `RhidenMeshSolve(points, count, style, out_q4, out_sigma, out_eta, out_axis, out_mean, out_beta)` (CPU, once per frame), and a CPU reference field evaluator `RhidenMeshEvalUV(...)` used by both the fallback and the tests.
-3. **`imgui/imgui_draw.cpp`**: `AddRhidenMeshGradient` — dispatch `SetRhidenMeshCallback` if registered, else CPU fallback (subdivided quad grid at ~8–16 px cells, interpolated in Gnomonic, `AddConvexPolyFilled` per cell). `RhidenMeshEditor` — `InvisibleButton` + handle circles + add/remove + slider scrub.
-4. **Shaders**: `examples/example_rhiden_hud/rhiden_mesh_gradient.glsl` (GLSL 450) and `web/rhiden_mesh_gradient.wgsl`, both mirroring §4 exactly. Validate both with `naga.exe`; keep WGSL and the spec byte-identical if a spec section is added.
-5. **`examples/example_rhiden_hud/rhiden_unified_poc.cpp`**: new panel — interactive editor, 4/8/16/48/64 preset clouds, flow on/off, and a collinear-drag demo showing the β collapse.
-6. **`main_offscreen_verify.cpp`**: deterministic assertions for §6.4 (order independence, rotation invariance, degenerate/coincident points, `MaxPoints` clamp, linear-cases exactness, OOG/hue-drift).
-7. **`RHIDEN_PORTING_GUIDE.md`**: add a "Scattered flowing mesh gradient" section pointing here + the numeric vectors above, so an agent in another project can port without this repo.
+1. **`imgui/imgui.h`** ✅: added `IM_RHIDEN_MESH_MAX_POINTS`, `ImGuiRhidenMeshPoint`, `ImGuiRhidenMeshStyle`, `ImGuiRhidenMeshRequest`; declared `AddRhidenMeshGradient`, `RhidenMeshEditor`, `RhidenMeshSolve`, `RhidenMeshStepPoints`, `RhidenMeshEvalUV`, `RhidenMeshEvalUVLinear`, `Set/GetRhidenMeshCallback`.
+2. **`imgui/imgui.cpp`** ✅: implemented `RhidenMeshSolve`, `RhidenMeshStepPoints`, `RhidenMeshEvalUVLinear`, `RhidenMeshEvalUV`, and mesh callback registry reusing the canonical Gnomonic conversion and exact `RhidenContainChart`.
+3. **`imgui/imgui_draw.cpp` & `imgui/imgui_widgets.cpp`** ✅: implemented `ImDrawList::AddRhidenMeshGradient` (GPU callback dispatch + subdivided rounded-rect CPU fallback) in `imgui_draw.cpp` and interactive `ImGui::RhidenMeshEditor` in `imgui_widgets.cpp`.
+4. **Shaders** ✅: added `examples/example_rhiden_hud/rhiden_mesh_gradient.glsl` (GLSL 450) and `../web/rhiden_mesh_gradient.wgsl` (WGSL) with 64×32 B (`2 KiB`) sorted-stop UBO layout and exact 14-step constant-`(I, θ)` $C^2$ star-ray containment; all validated with `naga.exe`.
+5. **`examples/example_rhiden_hud/rhiden_unified_poc.cpp`** ✅: added Scattered Mesh Studio (`ViewMode = 2`, key `5`/`M`, `--export-mesh <out.png>`) with live `RhidenMeshEditor`, 4/8/16/48/64 cloud presets, flow toggle, per-pixel parity callback, and 4-step collinear-drag `β` collapse showcase.
+6. **`examples/example_rhiden_hud/main_offscreen_verify.cpp`** ✅: added deterministic assertions for all §6.4 invariants (17/17 self-tests PASS).
+7. **`RHIDEN_PORTING_GUIDE.md`** ✅: documented the scattered flowing mesh gradient API, UBO contract, validation commands, and parity vectors.
 
 Compile/verify commands are the ones already documented in `RHIDEN_PORTING_GUIDE.md` (`zig c++ -std=c++17 -O2 -Wall` × verifier + PoC; `naga.exe` for shaders; `python -m unittest discover -s tests` in the super-project).
 

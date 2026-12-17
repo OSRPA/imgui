@@ -3683,6 +3683,86 @@ void ImDrawList::AddGlassCapsuleRhiden(const ImVec2& p_min, const ImVec2& p_max,
     }
 }
 
+// Scattered flowing Rhiden Option 1 Gnomonic mesh gradient:
+// Dispatches ImGuiRhidenMeshRequest to registered GPU callback if set, else renders a clean
+// pure-ImDrawList subdivided rounded-rect mesh evaluated through ImGui::RhidenMeshEvalUV().
+void ImDrawList::AddRhidenMeshGradient(const ImVec2& p_min, const ImVec2& p_max, const ImGuiRhidenMeshPoint* points, int count, const ImGuiRhidenMeshStyle* style, ImDrawFlags flags)
+{
+    const float w = p_max.x - p_min.x;
+    const float h = p_max.y - p_min.y;
+    if (w <= 0.0f || h <= 0.0f || !points || count <= 0)
+        return;
+
+    const ImGuiRhidenMeshStyle def_st;
+    const ImGuiRhidenMeshStyle& st = style ? *style : def_st;
+    if (st.Alpha <= 1e-4f)
+        return;
+
+    if ((flags & ImDrawFlags_RoundMask_) == 0)
+        flags |= ImDrawFlags_RoundAll;
+    float r = ((flags & ImDrawFlags_RoundMask_) == ImDrawFlags_RoundNone) ? 0.0f : ImMax(0.0f, st.Rounding);
+    r = ImMin(r, 0.5f * ImMin(w, h));
+
+    ImGuiRhidenMeshRequest req;
+    ImGui::RhidenMeshSolve(points, count, &st, &req);
+    if (req.Count <= 0)
+        return;
+    req.Min      = p_min;
+    req.Max      = p_max;
+    req.Rounding = r;
+
+    void* user_ctx = NULL;
+    ImDrawCallback mesh_cb = ImGui::GetRhidenMeshCallback(&user_ctx);
+    if (mesh_cb != NULL)
+    {
+        req.UserContext = user_ctx;
+        AddCallback(mesh_cb, &req, sizeof(req));
+        AddCallback(ImDrawCallback_ResetRenderState, NULL);
+        return;
+    }
+
+    // Pure-ImDrawList CPU fallback: subdivided rounded-rect grid evaluated in Gnomonic space (~12 px cells default)
+    const float cell_px = (float)ImClamp(st.CpuGridCellPx, 4, 48);
+    const int nx = ImClamp((int)ImCeil(w / cell_px), 4, 64);
+    const int ny = ImClamp((int)ImCeil(h / cell_px), 4, 64);
+    const float r_tl = (flags & ImDrawFlags_RoundTopLeft)     ? r : 0.0f;
+    const float r_tr = (flags & ImDrawFlags_RoundTopRight)    ? r : 0.0f;
+    const float r_br = (flags & ImDrawFlags_RoundBottomRight) ? r : 0.0f;
+    const float r_bl = (flags & ImDrawFlags_RoundBottomLeft)  ? r : 0.0f;
+
+    const ImVec2 uv = _Data->TexUvWhitePixel;
+    PrimReserve(nx * ny * 6, (nx + 1) * (ny + 1));
+    const ImDrawIdx base = (ImDrawIdx)_VtxCurrentIdx;
+    const float inv_w = 1.0f / w;
+    for (int iy = 0; iy <= ny; ++iy)
+    {
+        const float fy = (float)iy / (float)ny;
+        const float y = p_min.y + h * fy;
+        float x0, x1;
+        RhidenRoundedRectChordX(p_min, p_max, r_tl, r_tr, r_br, r_bl, y, x0, x1);
+        for (int ix = 0; ix <= nx; ++ix)
+        {
+            const float fx = (float)ix / (float)nx;
+            const float x = x0 + (x1 - x0) * fx;
+            const float u_glob = ImClamp((x - p_min.x) * inv_w, 0.0f, 1.0f);
+            const ImU32 col = ImGui::ColorConvertFloat4ToU32(ImGui::RhidenMeshEvalUV(req, u_glob, fy));
+            IM_APPEND_VTX(x, y, uv, col);
+        }
+    }
+    for (int iy = 0; iy < ny; ++iy)
+    {
+        for (int ix = 0; ix < nx; ++ix)
+        {
+            const ImDrawIdx i00 = (ImDrawIdx)(base + iy * (nx + 1) + ix);
+            const ImDrawIdx i10 = (ImDrawIdx)(i00 + 1);
+            const ImDrawIdx i01 = (ImDrawIdx)(i00 + (nx + 1));
+            const ImDrawIdx i11 = (ImDrawIdx)(i01 + 1);
+            IM_APPEND_TRI(i00, i10, i11);
+            IM_APPEND_TRI(i00, i11, i01);
+        }
+    }
+}
+
 void ImDrawList::AddText(ImFont* font, float font_size, const ImVec2& pos, ImU32 col, const char* text_begin, const char* text_end, float wrap_width, const ImVec4* cpu_fine_clip_rect)
 {
     if ((col & IM_COL32_A_MASK) == 0)
