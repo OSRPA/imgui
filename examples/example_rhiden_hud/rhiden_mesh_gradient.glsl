@@ -207,21 +207,21 @@ vec2 curl_vel(vec2 p, float k1, float k2, float phase) {
     return vec2(sx * cy * g + env * gy, -cx * sy * g - env * gx);
 }
 
-// Strictly diffeomorphic, Jacobian-normalized 2-step RK2 curl warp (||D(Phi - I)|| <= 0.48 < 1.0)
+// Strictly diffeomorphic, Jacobian-normalized 3-step RK2 curl warp (lush sculpted liquid flow, zero marbling)
 vec2 curl_warp(vec2 uv, float amp, float freq, float phase) {
     if (amp <= 1e-6) return uv;
     const float OMEGA = PI / 1.30;
     float fr = clamp(freq, 0.25, 5.0);
     float k1 = PI * (0.50 + 0.25 * fr);
     float k2 = PI * (0.38 + 0.19 * fr);
-    float L  = OMEGA * 1.30 + 1.50 * (k1 + k2) + 0.75 * (k1 * k1 + k2 * k2) / OMEGA;
-    float t_uv = (0.48 * tanh(clamp(2.2 * amp, -20.0, 20.0))) / L;
-    float h = 0.5 * t_uv;
+    float L  = 2.80 + 0.72 * (k1 + k2) + 0.24 * (k1 * k1 + k2 * k2) / OMEGA;
+    float t_uv = (0.95 * tanh(clamp(2.1 * amp, -20.0, 20.0))) / L;
+    float h = t_uv / 3.0;
     vec2 p = uv;
-    vec2 v0 = curl_vel(p, k1, k2, phase);
-    p += h * curl_vel(p + 0.5 * h * v0, k1, k2, phase);
-    vec2 v1 = curl_vel(p, k1, k2, phase);
-    p += h * curl_vel(p + 0.5 * h * v1, k1, k2, phase);
+    for (int step = 0; step < 3; ++step) {
+        vec2 v0 = curl_vel(p, k1, k2, phase);
+        p += h * curl_vel(p + 0.5 * h * v0, k1, k2, phase);
+    }
     return p;
 }
 

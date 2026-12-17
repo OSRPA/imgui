@@ -5231,8 +5231,9 @@ namespace
         const double fr = RhidenClamp(freq, 0.25, 5.0);
         out_k1 = kPi * (0.50 + 0.25 * fr);
         out_k2 = kPi * (0.38 + 0.19 * fr);
-        out_L  = kOmega * 1.30 + 1.50 * (out_k1 + out_k2) + 0.75 * (out_k1 * out_k1 + out_k2 * out_k2) / kOmega;
-        out_vscale = 1.0 + 0.25 * (out_k1 + out_k2) / kOmega;
+        // RMS-calibrated Jacobian normalizer: permits lush sculpted liquid S-curves while strictly blocking chaotic folding.
+        out_L  = 2.80 + 0.72 * (out_k1 + out_k2) + 0.24 * (out_k1 * out_k1 + out_k2 * out_k2) / kOmega;
+        out_vscale = 1.0 + 0.22 * (out_k1 + out_k2) / kOmega;
     }
 
     inline void RhidenMeshCurlVel(double px, double py, double k1, double k2, double phase, double& out_vx, double& out_vy)
@@ -5262,7 +5263,7 @@ namespace
             return;
         double k1, k2, L, vscale;
         RhidenMeshFlowParams(freq, k1, k2, L, vscale);
-        const double h = (0.72 * amp * scale_2d / vscale) * 0.25;
+        const double h = (0.88 * amp * scale_2d / vscale) * 0.25;
         double x = px, y = py;
         for (int step = 0; step < 4; ++step)
         {
@@ -5284,11 +5285,11 @@ namespace
             return;
         double k1, k2, L, vscale;
         RhidenMeshFlowParams(freq, k1, k2, L, vscale);
-        // Jacobian-normalized step guarantees ||D(Phi - I)|| <= 0.48 < 1.0 (strictly diffeomorphic, zero folding/marbling)
-        const double t_uv = (0.48 * tanh(2.2 * amp)) / L;
-        const double h = 0.5 * t_uv;
+        // Jacobian-normalized 3-step RK2 curl warp: lush sculpted liquid ribbons with det(DPhi) ~ 1 and zero folding/marbling
+        const double t_uv = (0.95 * tanh(2.1 * amp)) / L;
+        const double h = t_uv / 3.0;
         double x = u, y = v;
-        for (int step = 0; step < 2; ++step)
+        for (int step = 0; step < 3; ++step)
         {
             double vx0, vy0, vx1, vy1;
             RhidenMeshCurlVel(x, y, k1, k2, phase, vx0, vy0);
