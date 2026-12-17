@@ -11551,5 +11551,224 @@ void ImGui::TabItemLabelAndCloseButton(ImDrawList* draw_list, const ImRect& bb, 
         *out_just_closed = close_button_pressed;
 }
 
+//-----------------------------------------------------------------------------
+// [SECTION] Rhiden Option 1 Scattered Flowing Mesh Gradient Editor Widget
+//-----------------------------------------------------------------------------
+// Interactive authoring widget:
+//   - Drag handles with LMB; double-click empty canvas to add a handle (up to MaxPoints)
+//   - Right-click any handle (when count > 2) to remove it
+//   - Live PCA linearity axis guide + (rho, beta) badge + handle & style scrubbers
+//   - Returns true whenever a point was moved/added/removed or style was modified this frame.
+bool ImGui::RhidenMeshEditor(const char* id, const ImVec2& size, ImGuiRhidenMeshPoint* points, int* count, ImGuiRhidenMeshStyle* style)
+{
+    if (!points || !count)
+        return false;
+
+    ImGuiRhidenMeshStyle local_st;
+    ImGuiRhidenMeshStyle& st = style ? *style : local_st;
+    const int max_pts = ImClamp(st.MaxPoints, 2, IM_RHIDEN_MESH_MAX_POINTS);
+    *count = ImClamp(*count, 0, max_pts);
+
+    bool changed = false;
+    PushID(id ? id : "##rhiden_mesh_editor");
+    BeginGroup();
+
+    const float avail_w  = ImMax(200.0f, GetContentRegionAvail().x);
+    const float canvas_w = (size.x > 0.0f) ? size.x : avail_w;
+    const float canvas_h = (size.y > 0.0f) ? size.y : ImMax(140.0f, canvas_w * 0.56f);
+    const ImVec2 p_min = GetCursorScreenPos();
+    const ImVec2 p_max(p_min.x + canvas_w, p_min.y + canvas_h);
+
+    InvisibleButton("##mesh_canvas", ImVec2(canvas_w, canvas_h), ImGuiButtonFlags_MouseButtonLeft | ImGuiButtonFlags_MouseButtonRight);
+    const bool canvas_hovered = IsItemHovered();
+    const bool canvas_active  = IsItemActive();
+
+    ImGuiStorage* storage = GetStateStorage();
+    const ImGuiID key_sel  = GetID("##sel");
+    const ImGuiID key_drag = GetID("##drag");
+    int sel_idx  = storage->GetInt(key_sel, 0);
+    int drag_idx = storage->GetInt(key_drag, -1);
+    if (*count <= 0)
+    {
+        sel_idx  = -1;
+        drag_idx = -1;
+    }
+    else
+    {
+        if (sel_idx < 0 || sel_idx >= *count) sel_idx = 0;
+        if (drag_idx >= *count) drag_idx = -1;
+    }
+
+    const ImVec2 mouse = GetIO().MousePos;
+    const float hit_r = 12.0f;
+    int hovered_idx = -1;
+    if (canvas_hovered && *count > 0)
+    {
+        float best_d2 = hit_r * hit_r;
+        for (int i = 0; i < *count; ++i)
+        {
+            const float hx = p_min.x + points[i].Pos.x * canvas_w;
+            const float hy = p_min.y + points[i].Pos.y * canvas_h;
+            const float dx = mouse.x - hx;
+            const float dy = mouse.y - hy;
+            const float d2 = dx * dx + dy * dy;
+            if (d2 <= best_d2)
+            {
+                best_d2 = d2;
+                hovered_idx = i;
+            }
+        }
+    }
+
+    if (canvas_hovered && IsMouseClicked(ImGuiMouseButton_Left))
+    {
+        if (hovered_idx >= 0)
+        {
+            sel_idx  = hovered_idx;
+            drag_idx = hovered_idx;
+        }
+        else if (IsMouseDoubleClicked(ImGuiMouseButton_Left) && *count < max_pts)
+        {
+            const float u = ImClamp((mouse.x - p_min.x) / ImMax(canvas_w, 1.0f), 0.0f, 1.0f);
+            const float v = ImClamp((mouse.y - p_min.y) / ImMax(canvas_h, 1.0f), 0.0f, 1.0f);
+            ImGuiRhidenMeshRequest cur_req;
+            RhidenMeshSolve(points, *count, &st, &cur_req);
+            ImVec4 col = (*count > 0) ? RhidenMeshEvalUV(cur_req, u, v) : ImVec4(0.22f, 0.86f, 0.78f, 1.0f);
+            col.w = 1.0f;
+            const int idx = *count;
+            points[idx] = ImGuiRhidenMeshPoint(ImVec2(u, v), col, 0.0f, 1.0f);
+            *count = idx + 1;
+            sel_idx  = idx;
+            drag_idx = idx;
+            changed  = true;
+        }
+    }
+
+    if (drag_idx >= 0 && drag_idx < *count)
+    {
+        if ((canvas_active || IsMouseDown(ImGuiMouseButton_Left)) && IsMouseDown(ImGuiMouseButton_Left))
+        {
+            const float nx = ImClamp((mouse.x - p_min.x) / ImMax(canvas_w, 1.0f), 0.0f, 1.0f);
+            const float ny = ImClamp((mouse.y - p_min.y) / ImMax(canvas_h, 1.0f), 0.0f, 1.0f);
+            if (ImFabs(nx - points[drag_idx].Pos.x) > 1e-5f || ImFabs(ny - points[drag_idx].Pos.y) > 1e-5f)
+            {
+                points[drag_idx].Pos = ImVec2(nx, ny);
+                changed = true;
+            }
+        }
+        else
+        {
+            drag_idx = -1;
+        }
+    }
+
+    if (canvas_hovered && hovered_idx >= 0 && *count > 2 && IsMouseClicked(ImGuiMouseButton_Right))
+    {
+        for (int i = hovered_idx; i < *count - 1; ++i)
+            points[i] = points[i + 1];
+        (*count)--;
+        if (sel_idx >= *count) sel_idx = *count - 1;
+        drag_idx = -1;
+        changed  = true;
+    }
+
+    storage->SetInt(key_sel,  sel_idx);
+    storage->SetInt(key_drag, drag_idx);
+
+    // Draw mesh gradient field + PCA collapse indicator + draggable handles
+    ImDrawList* dl = GetWindowDrawList();
+    dl->AddRhidenMeshGradient(p_min, p_max, points, *count, &st);
+    dl->AddRect(p_min, p_max, IM_COL32(255, 255, 255, 72), st.Rounding, 0, 1.2f);
+
+    ImGuiRhidenMeshRequest req;
+    RhidenMeshSolve(points, *count, &st, &req);
+
+    // Visualize PCA major axis when linearity collapse is active (beta > 0.02)
+    if (req.Count >= 2 && req.Beta > 0.02f)
+    {
+        const float u0 = req.ProjU[0];
+        const float u1 = req.ProjU[req.Count - 1];
+        const ImVec2 a_uv(req.MeanPos.x + req.Axis.x * u0, req.MeanPos.y + req.Axis.y * u0);
+        const ImVec2 b_uv(req.MeanPos.x + req.Axis.x * u1, req.MeanPos.y + req.Axis.y * u1);
+        const ImVec2 a_px(p_min.x + a_uv.x * canvas_w, p_min.y + a_uv.y * canvas_h);
+        const ImVec2 b_px(p_min.x + b_uv.x * canvas_w, p_min.y + b_uv.y * canvas_h);
+        const int a_col = (int)ImClamp(req.Beta * 210.0f, 20.0f, 210.0f);
+        dl->AddLine(a_px, b_px, IM_COL32(255, 255, 255, a_col), 1.6f);
+    }
+
+    for (int i = 0; i < *count; ++i)
+    {
+        const ImVec2 c_px(p_min.x + points[i].Pos.x * canvas_w, p_min.y + points[i].Pos.y * canvas_h);
+        const bool is_sel = (i == sel_idx);
+        const bool is_hov = (i == hovered_idx);
+        const float rad   = is_sel ? 8.5f : (is_hov ? 7.5f : 6.0f);
+        dl->AddCircleFilled(c_px, rad + 2.2f, IM_COL32(8, 12, 20, 175), 20);
+        dl->AddCircleFilled(c_px, rad,        ColorConvertFloat4ToU32(ImVec4(points[i].Color.x, points[i].Color.y, points[i].Color.z, 1.0f)), 20);
+        dl->AddCircle(c_px, rad + 0.5f, is_sel ? IM_COL32(255, 255, 255, 255) : IM_COL32(226, 236, 248, 210), 20, is_sel ? 2.2f : 1.3f);
+    }
+
+    // Compact corner status badge (N/Max, PCA rho, beta)
+    char badge[96];
+    ImFormatString(badge, IM_ARRAYSIZE(badge), "N=%d/%d  rho=%.2f  beta=%.2f", *count, max_pts, req.Rho, req.Beta);
+    const ImVec2 bsz = CalcTextSize(badge);
+    const ImVec2 bmin(p_min.x + 8.0f, p_min.y + 8.0f);
+    const ImVec2 bmax(bmin.x + bsz.x + 14.0f, bmin.y + bsz.y + 8.0f);
+    dl->AddRectFilled(bmin, bmax, IM_COL32(10, 14, 22, 195), 5.0f);
+    dl->AddText(ImVec2(bmin.x + 7.0f, bmin.y + 4.0f), IM_COL32(236, 244, 255, 245), badge);
+
+    // Compact interactive controls below canvas
+    PushItemWidth(ImMax(120.0f, canvas_w * 0.48f));
+    if (sel_idx >= 0 && sel_idx < *count)
+    {
+        if (ColorEdit3("Handle Color", &points[sel_idx].Color.x, ImGuiColorEditFlags_NoInputs))
+            changed = true;
+        SameLine();
+        if (Button("+ Add") && *count < max_pts)
+        {
+            const int idx = *count;
+            const float angle = (float)idx * 2.3999632f;
+            const float rad_p = 0.22f + 0.18f * fmodf((float)idx * 0.37f, 1.0f);
+            const ImVec2 pos(ImClamp(0.5f + ImCos(angle) * rad_p, 0.08f, 0.92f),
+                             ImClamp(0.5f + ImSin(angle) * rad_p, 0.08f, 0.92f));
+            const ImVec4 col = RhidenMeshEvalUV(req, pos.x, pos.y);
+            points[idx] = ImGuiRhidenMeshPoint(pos, ImVec4(col.x, col.y, col.z, 1.0f), 0.0f, 1.0f);
+            *count = idx + 1;
+            sel_idx = idx;
+            storage->SetInt(key_sel, sel_idx);
+            changed = true;
+        }
+        SameLine();
+        if (Button("- Remove") && *count > 2)
+        {
+            for (int i = sel_idx; i < *count - 1; ++i)
+                points[i] = points[i + 1];
+            (*count)--;
+            if (sel_idx >= *count) sel_idx = *count - 1;
+            storage->SetInt(key_sel, sel_idx);
+            changed = true;
+        }
+        if (sel_idx >= 0 && sel_idx < *count)
+        {
+            if (SliderFloat("Handle Weight", &points[sel_idx].Weight, 0.0f, 3.0f, "%.2f"))
+                changed = true;
+            if (SliderFloat("Handle Radius", &points[sel_idx].Radius, 0.0f, 0.60f, points[sel_idx].Radius <= 0.0f ? "Auto k-NN" : "%.2f"))
+                changed = true;
+        }
+    }
+    if (style != NULL)
+    {
+        if (SliderFloat("Softness", &st.Softness, 0.20f, 1.40f, "%.2f")) changed = true;
+        if (SliderFloat("Vitality", &st.Vitality, 0.00f, 1.00f, "%.2f")) changed = true;
+        if (SliderFloat("Flow Amp", &st.FlowAmplitude, 0.00f, 0.20f, "%.3f")) changed = true;
+        if (SliderFloat("Flow Freq", &st.FlowFrequency, 0.50f, 5.00f, "%.2f")) changed = true;
+        if (Checkbox("Collapse to Endpoints Only", &st.LinearCollapseToEndpoints)) changed = true;
+    }
+    PopItemWidth();
+
+    EndGroup();
+    PopID();
+    return changed;
+}
+
 
 #endif // #ifndef IMGUI_DISABLE

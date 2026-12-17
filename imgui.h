@@ -184,6 +184,9 @@ struct ImDrawChannel;               // Temporary storage to output draw commands
 struct ImDrawCmd;                   // A single draw command within a parent ImDrawList (generally maps to 1 GPU draw call, unless it is a callback)
 struct ImDrawData;                  // All draw command lists required to render the frame + pos/size coordinates to use for the projection matrix.
 struct ImDrawList;                  // A single draw command list (generally one per window, conceptually you may see this as a dynamic "mesh" builder)
+#ifndef ImDrawCallback
+typedef void (*ImDrawCallback)(const ImDrawList* parent_list, const ImDrawCmd* cmd);
+#endif
 struct ImDrawListSharedData;        // Data shared among multiple draw lists (typically owned by parent ImGui context, but you may create one yourself)
 struct ImDrawListSplitter;          // Helper to split a draw list into different layers which can be drawn into out of order, then flattened back.
 struct ImDrawVert;                  // A single vertex (pos + uv + col = 20 bytes by default. Override layout with IMGUI_OVERRIDE_DRAWVERT_STRUCT_LAYOUT)
@@ -223,6 +226,14 @@ struct ImGuiTableColumnSortSpecs;   // Sorting specification for one column of a
 struct ImGuiTextBuffer;             // Helper to hold and append into a text buffer (~string builder)
 struct ImGuiTextFilter;             // Helper to parse and apply text filters (e.g. "aaaaa[,bbbbb][,ccccc]")
 struct ImGuiViewport;               // A Platform Window (always only one in 'master' branch), in the future may represent Platform Monitor
+struct ImGuiRhidenBlurRequest;      // Payload passed to registered Rhiden Blur v2 GPU backdrop callback
+struct ImGuiRhidenGlassStyle;       // Parameters for AddGlassCapsuleRhiden() frosted/glass UI surfaces
+struct ImGuiRhidenMeshPoint;        // Control point for scattered flowing Rhiden Gnomonic mesh gradient
+struct ImGuiRhidenMeshRequest;      // Payload passed to registered Rhiden scattered mesh gradient GPU callback
+struct ImGuiRhidenMeshStyle;        // Style parameters for AddRhidenMeshGradient() / RhidenMeshEditor()
+struct ImGuiRhidenParams;           // Surround-conditioned Rhiden Option 1 Riemannian metric parameters
+struct ImGuiRhidenRamp;             // Pre-baked arc-length-uniform 3-D Rhiden geodesic color ramp LUT
+struct ImGuiRhidenSdfRequest;       // Payload passed to optional GPU analytical SDF shader callback (rhiden_sdf_primitives.{wgsl,glsl})
 
 // Enumerations
 // - We don't use strongly typed enums much because they add constraints (can't extend in private code, can't store typed in bit fields, extra casting on iteration)
@@ -1067,10 +1078,11 @@ namespace ImGui
     // Color Utilities
     IMGUI_API ImVec4        ColorConvertU32ToFloat4(ImU32 in);
     IMGUI_API ImU32         ColorConvertFloat4ToU32(const ImVec4& in);
-    // Fermi Geodesic-Polar (BT.2100 ICtCp on sRGB / BT.709 203 nits, LUT-accelerated)
+    // Fermi Geodesic-Polar & Rhiden Option 1 Color Space (BT.2100 ICtCp on sRGB / BT.709 203 nits, surround S_r in [0,1])
     // - Fermi: (tau in [0, tau_max], r in [0, r_max] JND, theta in [0, 2*pi))
     // - Normalized cylinder: (h = theta/(2*pi) in [0,1], u = r/r_max in [0,1], v = tau/tau_max in [0,1])
-    // - Surround S_r in [0, 1] (CIE 248:2022): 0.0 = Dark Room, 1.0 = Bright Booth (full g(S_r = 1))
+    // - Legacy unsuffixed ColorFermi* / ColorConvert*Fermi functions default to S_r = 0 (Dark Room); use *Ex(..., sr) for picker surround.
+    // - Rhiden Option 1 APIs (ColorRhiden* / BuildRhiden* / RhidenMesh* / ImDrawList::Add*Geodesic* / *Rhiden*) inherit GetRhidenSurround() (default 1.0 = UI/Surface).
     struct Fermi { float tau, r, theta; };
     struct RGB { float r, g, b; };
     struct FermiMetricParams { float alpha_c, alpha_h, k_i, beta, shear, gamma_i, inv_ac, inv_beta; };
@@ -1109,6 +1121,35 @@ namespace ImGui
     IMGUI_API float         ColorFermiSliceCurvatureK(float s, float sr);
     IMGUI_API float         ColorFermiHueBarArcElement(float d_tau, float d_r, float d_theta, float r_mid, float tau_mid, float sr);
     IMGUI_API float         ColorFermiPairDistanceLinearSRGB(RGB a, RGB b, float sr, bool use_dr = false);
+    // Rhiden Option 1 Geodesic, Containment, Blur v2, SDF & Scattered Flowing Mesh APIs (sr < 0 inherits GetRhidenSurround(), default 1.0)
+    IMGUI_API void              SetRhidenSurround(float sr);                                        // Set app-global viewing surround S_r in [0,1] (default 1.0 = surface/UI)
+    IMGUI_API float             GetRhidenSurround();                                                // Get app-global viewing surround S_r in [0,1]
+    IMGUI_API ImGuiRhidenParams GetRhidenParams(float sr = -1.0f);                                  // Option 1 parameters with geometric scale interpolation (sr < 0 = global S_r)
+    IMGUI_API Fermi             ColorConvertLinearSRGBtoRhidenFermi(RGB c, float sr = -1.0f);       // Linear sRGB [0,1] -> Rhiden Option 1 Fermi (tau, r, theta)
+    IMGUI_API float             ColorRhidenTauMax(float sr = -1.0f);                                // Rhiden Option 1 neutral-axis JND arc length at 203 nits white
+    IMGUI_API RGB               ColorConvertFermitoLinearSRGBContained(Fermi f, float sr = -1.0f);   // Rhiden Option 1 Fermi -> C^2 star-ray contained linear sRGB [0,1] (0.00% OOG, 0.0000 deg true hue drift)
+    IMGUI_API void              ColorConvertLinearSRGBtoRhidenGnomonic(RGB c, float& out_a, float& out_tp, float& out_pp, float sr = -1.0f); // Linear sRGB -> BT.2100 linear-I (a) + sheared Gnomonic opponent (T', P')
+    IMGUI_API RGB               ColorConvertRhidenGnomonicToLinearSRGBContained(float a, float tp, float pp, float sr = -1.0f); // BT.2100 linear-I (a) + Gnomonic (T', P') -> C^2 star-ray contained linear sRGB [0,1]
+    IMGUI_API float             ColorRhidenDistance(const ImVec4& col_a, const ImVec4& col_b, float sr = -1.0f);                  // Exact Rhiden Option 1 Riemannian JND distance between two sRGB colors
+    IMGUI_API float             ColorRhidenHKBrightness(const ImVec4& col, float k_hk = 0.25f);                                   // Perceived H-K brightness B_HK = I + k_hk * C_HK (half-wave rectified BT.2100 C_t >= 0)
+    IMGUI_API RGB               ColorRhidenContainLinear(RGB linear_srgb, float sr = -1.0f);                                      // C^2 piecewise-exact tanh star-ray gamut containment (0.00% OOG, 0.0000 deg Fermi hue drift)
+    IMGUI_API ImVec4            ColorRhidenGeodesicLerp(const ImVec4& col_a, const ImVec4& col_b, float t, float sr = -1.0f);     // O(1) Rhiden Gnomonic-dome geodesic chord with exact 8-step JND arc-length speed + C^2 contain
+    IMGUI_API ImU32             ColorRhidenGeodesicLerpU32(ImU32 col_a, ImU32 col_b, float t, float sr = -1.0f);                  // Packed ImU32 convenience overload
+    IMGUI_API ImVec4            ColorRhidenPolarLerp(const ImVec4& col_a, const ImVec4& col_b, float t, float sr = -1.0f);        // Shortest-arc constant-chroma Rhiden polar interpolation + C^2 star-ray containment
+    IMGUI_API ImVec4            ColorRhidenGeodesicTint(const ImVec4& bg_srgb, const ImVec4& tint_srgb, float tint_alpha, float sr = -1.0f); // Soft-weighted (a + 0.08) Gnomonic linear-s Rhiden tint (Rhiden Blur v2)
+    IMGUI_API void              BuildRhidenGeodesicRamp(ImGuiRhidenRamp* out_ramp, const ImVec4* anchor_colors, int anchor_count, int lut_count = 256, float sr = -1.0f); // Chromatic-slice geodesic solver (zero Hunt I-dip) + exact 3-D Rhiden JND arc-length LUT
+    IMGUI_API void              BuildRhidenHealthRamp(ImGuiRhidenRamp* out_ramp, bool pleasantness_mode = true, float sr = -1.0f); // Pre-calibrated Tab-HP ramp (true: Perceptual Pleasantness #FF4778->#FFB057->#38E8C6; false: Physiological Ergonomic #F54242->#F5A338->#2AEAB4)
+    IMGUI_API void              SetRhidenBlurCallback(ImDrawCallback callback, void* user_ctx = NULL);                            // Optional backend hook: invoked by AddGlassCapsuleRhiden() with ImGuiRhidenBlurRequest payload
+    IMGUI_API ImDrawCallback    GetRhidenBlurCallback(void** out_user_ctx = NULL);                                                // Query currently registered Rhiden Blur v2 backdrop callback
+    IMGUI_API void              SetRhidenSdfCallback(ImDrawCallback callback, void* user_ctx = NULL);                             // Optional backend hook: dispatches AddLineGeodesic / AddRectGlassRimRhiden to analytical SDF GPU shader
+    IMGUI_API ImDrawCallback    GetRhidenSdfCallback(void** out_user_ctx = NULL);                                                 // Query currently registered analytical SDF shader callback
+    IMGUI_API void              SetRhidenMeshCallback(ImDrawCallback callback, void* user_ctx = NULL);                            // Optional backend hook: dispatches AddRhidenMeshGradient() to scattered flowing mesh GPU shader
+    IMGUI_API ImDrawCallback    GetRhidenMeshCallback(void** out_user_ctx = NULL);                                                // Query currently registered scattered mesh gradient callback
+    IMGUI_API void              RhidenMeshSolve(const ImGuiRhidenMeshPoint* points, int count, const ImGuiRhidenMeshStyle* style, ImGuiRhidenMeshRequest* out_req, float sr = -1.0f); // Per-frame CPU solver: Gnomonic Q4 packing, cumulative-weight k-NN bandwidths, PCA linearity & canonical stop sort
+    IMGUI_API void              RhidenMeshStepPoints(ImGuiRhidenMeshPoint* points, int count, float dt, float bounds_margin = 0.04f); // Optional Lagrangian drift helper: advances Pos += Vel * dt with soft reflective bounds
+    IMGUI_API RGB               RhidenMeshEvalUVLinear(const ImGuiRhidenMeshRequest& req, float u, float v, float time_sec = -1.0f); // Exact CPU reference evaluator at normalized (u,v) in [0,1]^2 -> contained linear sRGB [0,1] (0.00% OOG, 0.0000 deg contain dH)
+    IMGUI_API ImVec4            RhidenMeshEvalUV(const ImGuiRhidenMeshRequest& req, float u, float v, float time_sec = -1.0f);    // Exact CPU reference evaluator at normalized (u,v) in [0,1]^2 -> sRGB RGBA
+    IMGUI_API bool              RhidenMeshEditor(const char* id, const ImVec2& size, ImGuiRhidenMeshPoint* points, int* count, ImGuiRhidenMeshStyle* style); // Interactive scattered mesh editor: drag handles, double-click add, right-click remove, live style scrub
     // Inputs Utilities: Raw Keyboard/Mouse/Gamepad Access
     // - Consider using the Shortcut() function instead of IsKeyPressed()/IsKeyChordPressed()! Shortcut() is easier to use and better featured (can do focus routing check).
     // - the ImGuiKey enum contains all possible keyboard, mouse and gamepad inputs (e.g. ImGuiKey_A, ImGuiKey_MouseLeft, ImGuiKey_GamepadDpadUp...).
@@ -3107,6 +3148,159 @@ struct ImColor
     static ImColor Fermi(float h, float u, float v, float alpha = 1.0f)   { float r, g, b; ImGui::ColorConvertFermitoRGB(h, u, v, r, g, b); return ImColor(r, g, b, alpha); }
 };
 
+// Rhiden Option 1 surround-conditioned Riemannian metric parameters
+struct ImGuiRhidenParams
+{
+    float AlphaC;   // Radial chroma curvature (0.0085 @ S_r=0 -> 0.0438 @ S_r=1, geometric)
+    float AlphaH;   // Azimuthal hue curvature (0.0038 @ S_r=0 -> 0.0215 @ S_r=1, geometric)
+    float KI;       // Achromatic scale        (1.000  @ S_r=0 -> 0.371   @ S_r=1, geometric)
+    float Beta;     // Tritan-protan ratio     (1.000  @ S_r=0 -> 1.530   @ S_r=1, geometric)
+    float Shear;    // Opponent axis shear     (0.000  @ S_r=0 -> 0.279   @ S_r=1, linear)
+    float GammaI;   // Smooth C^inf Hunt warp  (0.000  @ S_r=0 -> 0.670   @ S_r=1, linear)
+};
+
+// Pre-baked uniform-JND 3-D Rhiden geodesic color ramp (O(1) sampling per frame, zero heap alloc)
+struct ImGuiRhidenRamp
+{
+    static constexpr int kMaxStops = 256;
+    ImU32   Colors[kMaxStops];
+    ImVec4  ColorsF[kMaxStops];
+    int     Count;
+    float   TotalJnd;
+
+    ImGuiRhidenRamp() : Count(0), TotalJnd(0.0f) {}
+    IMGUI_API ImU32  Sample(float t, float alpha_mul = 1.0f) const;
+    IMGUI_API ImVec4 SampleFloat4(float t, float alpha_mul = 1.0f) const;
+};
+
+// Parameters for frosted / optical glass HUD capsules (AddGlassCapsuleRhiden)
+struct ImGuiRhidenGlassStyle
+{
+    float   BlurSigma;          // Backdrop blur sigma in px (passed to GPU Rhiden Blur v2 callback if registered)
+    float   Vitality;           // Cauchy-Schwarz chroma preservation [0, 1] (default 0.35)
+    float   GlassEdge;          // C^inf convex BK7 rim refraction depth [0, 1] (default 0.65)
+    float   TintAlpha;          // Soft-weighted Fermi geodesic tint strength [0, 1] (default 0.16)
+    float   RimAlpha;           // Outer convex glass rim opacity [0, 1] (default 0.55)
+    float   SpecularAlpha;      // Top-left directional specular sheen opacity [0, 1] (default 0.42)
+    float   FillFallbackAlpha;  // Translucent smoked fallback opacity when no GPU blur callback is active (default 0.62)
+    ImVec4  TintColor;          // sRGB tint color (default cool slate-white)
+    ImVec4  RimColor;           // sRGB rim highlight color (default pure crisp ice)
+
+    ImGuiRhidenGlassStyle()
+        : BlurSigma(8.0f), Vitality(0.35f), GlassEdge(0.65f), TintAlpha(0.16f)
+        , RimAlpha(0.55f), SpecularAlpha(0.42f), FillFallbackAlpha(0.62f)
+        , TintColor(0.07f, 0.09f, 0.14f, 1.0f), RimColor(0.95f, 0.98f, 1.00f, 1.0f) {}
+};
+
+// Userdata copied into ImDrawCmd::UserCallbackData when AddGlassCapsuleRhiden() triggers a backend blur pass
+struct ImGuiRhidenBlurRequest
+{
+    ImVec2  Min;
+    ImVec2  Max;
+    float   Rounding;
+    float   BlurSigma;
+    float   Vitality;
+    float   GlassEdge;
+    float   TintAlpha;
+    float   SurroundSr;
+    ImVec4  TintColor;
+    void*   UserContext;
+};
+
+// Userdata copied into ImDrawCmd::UserCallbackData when analytical SDF GPU callback is active
+struct ImGuiRhidenSdfRequest
+{
+    int     Mode;               // 0=LineGeodesic, 1=RectGlassRim, 2=CapsuleFill, 3=4CornerFill
+    ImVec2  P0;                 // Rect min OR line start p1
+    ImVec2  P1;                 // Rect max OR line end p2
+    float   Rounding;           // Corner radius (px)
+    float   Thickness;          // Stroke thickness (px)
+    float   GlowStrength;       // Optical bloom strength [0..1]
+    float   SideTaper;          // Mid-side opacity ratio [0..1]
+    float   CornerGlint;        // BK7 top-left directional specular [0..1]
+    float   SurroundSr;         // App-global Rhiden Option 1 surround S_r [0..1]
+    ImVec4  Col0;               // Top / TL / start color (sRGB RGBA)
+    ImVec4  Col1;               // Bottom / TR / end color (sRGB RGBA)
+    ImVec4  Col2;               // BR color (mode 3)
+    ImVec4  Col3;               // BL color (mode 3)
+    void*   UserContext;
+};
+
+#ifndef IM_RHIDEN_MESH_MAX_POINTS
+#define IM_RHIDEN_MESH_MAX_POINTS 64      // override in imconfig.h; 64 * 32B = 2 KiB, one UBO
+#endif
+
+// Control point for scattered flowing Rhiden Gnomonic mesh gradient (order-independent)
+struct ImGuiRhidenMeshPoint
+{
+    ImVec2  Pos;        // normalized [0,1]^2 inside the target rect
+    ImVec2  Vel;        // optional drift velocity (units/sec) for Lagrangian motion
+    ImVec4  Color;      // sRGB RGBA authoring color
+    float   Radius;     // <= 0 => automatic cumulative-weight k-NN adaptive bandwidth
+    float   Weight;     // relative dominance, default 1.0 (fading 0->1 is pop-free)
+
+    ImGuiRhidenMeshPoint()
+        : Pos(0.5f, 0.5f), Vel(0.0f, 0.0f), Color(1.0f, 1.0f, 1.0f, 1.0f), Radius(0.0f), Weight(1.0f) {}
+    ImGuiRhidenMeshPoint(const ImVec2& pos, const ImVec4& col, float radius = 0.0f, float weight = 1.0f, const ImVec2& vel = ImVec2(0.0f, 0.0f))
+        : Pos(pos), Vel(vel), Color(col), Radius(radius), Weight(weight) {}
+};
+
+// Style parameters for AddRhidenMeshGradient() / RhidenMeshEditor()
+struct ImGuiRhidenMeshStyle
+{
+    int     MaxPoints;                 // instance limit, clamped to [2, IM_RHIDEN_MESH_MAX_POINTS]
+    int     MaxInfluences;             // 0 = all (recommended); >0 = smooth C^1 squared top-K cap
+    float   Softness;                  // default 0.62 (adaptive k-NN bandwidth scale)
+    float   Vitality;                  // default 0.38 (Cauchy-Schwarz chroma lift [0..1])
+    float   FlowAmplitude;             // 0 = static; >0 = divergence-free curl warp amplitude (screen fraction)
+    float   FlowSpeed;                 // radians/sec multiplier on Time (default 1.0)
+    float   FlowFrequency;             // default 2.2 (streamfunction spatial frequency)
+    float   LinearityThresholdLo;      // default 0.05 (PCA aspect ratio rho where beta = 1)
+    float   LinearityThresholdHi;      // default 0.40 (PCA aspect ratio rho where beta = 0)
+    bool    LinearCollapseToEndpoints; // false = multi-stop piecewise linear (recommended), true = 2-stop extremes only
+    float   Time;                      // explicit animation time in seconds (< 0 => auto ImGui::GetTime())
+    float   Rounding;                  // optional rounded-rect clipping radius in px (default 0.0)
+    float   Alpha;                     // overall opacity multiplier [0..1] (default 1.0)
+    int     CpuGridCellPx;             // CPU fallback target cell size in px (default 12, clamped [4..48])
+    bool    Behind;                    // true = GPU callback samples live backdrop, false = pure shading
+
+    ImGuiRhidenMeshStyle()
+        : MaxPoints(IM_RHIDEN_MESH_MAX_POINTS), MaxInfluences(0)
+        , Softness(0.62f), Vitality(0.38f)
+        , FlowAmplitude(0.0f), FlowSpeed(1.0f), FlowFrequency(2.2f)
+        , LinearityThresholdLo(0.05f), LinearityThresholdHi(0.40f)
+        , LinearCollapseToEndpoints(false)
+        , Time(-1.0f), Rounding(0.0f), Alpha(1.0f), CpuGridCellPx(12), Behind(false) {}
+};
+
+// Userdata copied into ImDrawCmd::UserCallbackData when scattered mesh GPU callback is active
+struct ImGuiRhidenMeshRequest
+{
+    ImVec2  Min;
+    ImVec2  Max;
+    float   Rounding;
+    float   Alpha;
+    int     Count;                                  // points actually submitted (<= MaxPoints)
+    int     MaxInfluences;
+    float   Softness, Vitality;
+    float   FlowAmplitude, FlowSpeed, FlowFrequency;
+    float   Time;                                   // resolved time in seconds
+    float   LinearityThresholdLo, LinearityThresholdHi;
+    int     LinearCollapseToEndpoints;
+    float   SurroundSr;
+    float   Beta;                                   // PCA linearity collapse weight [0..1] (1 = pure 1-D, 0 = pure 2-D)
+    float   Rho;                                    // PCA aspect ratio sqrt(lambda2 / lambda1) in [0..1]
+    ImVec4  Q4[IM_RHIDEN_MESH_MAX_POINTS];          // (I, T', P', s^2) packed on CPU, sorted by ascending ProjU
+    ImVec2  Pos[IM_RHIDEN_MESH_MAX_POINTS];         // sorted to match Q4
+    float   Sigma[IM_RHIDEN_MESH_MAX_POINTS];       // adaptive (or explicit) bandwidth, sorted to match Q4
+    float   Eta[IM_RHIDEN_MESH_MAX_POINTS];         // log(max(Weight, 1e-6)), sorted to match Q4
+    float   ProjU[IM_RHIDEN_MESH_MAX_POINTS];       // projected 1-D stop coordinate (p_i - MeanPos) . Axis, ascending
+    ImVec2  Axis;                                   // PCA major eigenvector e1
+    ImVec2  MeanPos;                                // weighted centroid of control points
+    int     Behind;                                 // 1 = sample backdrop, 0 = pure shading
+    void*   UserContext;
+};
+
 //-----------------------------------------------------------------------------
 // [SECTION] Multi-Select API flags and structures (ImGuiMultiSelectFlags, ImGuiSelectionRequestType, ImGuiSelectionRequest, ImGuiMultiSelectIO, ImGuiSelectionBasicStorage)
 //-----------------------------------------------------------------------------
@@ -3283,9 +3477,6 @@ typedef unsigned short ImDrawIdx;   // Default: 16-bit (for maximum compatibilit
 //  B) render a complex 3D scene inside a UI element without an intermediate texture/render target, etc.
 // The expected behavior from your rendering function is 'if (cmd.UserCallback != NULL) { cmd.UserCallback(parent_list, cmd); } else { RenderTriangles() }'
 // If you want to override the signature of ImDrawCallback, you can simply use e.g. '#define ImDrawCallback MyDrawCallback' (in imconfig.h) + update rendering backend accordingly.
-#ifndef ImDrawCallback
-typedef void (*ImDrawCallback)(const ImDrawList* parent_list, const ImDrawCmd* cmd);
-#endif
 
 // Typically, 1 command = 1 GPU draw call (unless command is a callback)
 // - VtxOffset: When 'io.BackendFlags & ImGuiBackendFlags_RendererHasVtxOffset' is enabled,
@@ -3524,6 +3715,18 @@ struct ImDrawList
     inline    void  AddPolyline(const ImVec2* points, int num_points, ImU32 col, float thickness, ImDrawFlags flags = 0) { _AddPolyline(points, num_points, col, thickness, flags, FLT_MAX); }
     IMGUI_API void  AddConvexPolyFilled(const ImVec2* points, int num_points, ImU32 col, ImDrawFlags flags = 0);
     IMGUI_API void  AddConcavePolyFilled(const ImVec2* points, int num_points, ImU32 col);
+
+    // Rhiden Option 1 Perceptual Geodesic & Glass Primitives (works on any backend; optional GPU Rhiden Blur v2 hook)
+    IMGUI_API void  AddLineGeodesic(const ImVec2& p1, const ImVec2& p2, ImU32 col1, ImU32 col2, float thickness = 1.0f, int segments = 0, ImDrawFlags flags = 0);
+    IMGUI_API void  AddPolylineGeodesic(const ImVec2* points, const ImU32* cols, int num_points, float thickness = 1.0f, ImDrawFlags flags = 0);
+    IMGUI_API void  AddPolylineGeodesic(const ImVec2* points, int num_points, ImU32 col_start, ImU32 col_end, float thickness = 1.0f, ImDrawFlags flags = 0);
+    IMGUI_API void  AddRectGeodesic(const ImVec2& p_min, const ImVec2& p_max, ImU32 col_top, ImU32 col_bottom, float rounding = 0.0f, float thickness = 1.0f, ImDrawFlags flags = 0, int side_segments = 12);
+    IMGUI_API void  AddRectGeodesicMultiColor(const ImVec2& p_min, const ImVec2& p_max, ImU32 col_tl, ImU32 col_tr, ImU32 col_br, ImU32 col_bl, float rounding = 0.0f, float thickness = 1.0f, ImDrawFlags flags = 0, int side_segments = 12);
+    IMGUI_API void  AddRectFilledGeodesic(const ImVec2& p_min, const ImVec2& p_max, ImU32 col_tl, ImU32 col_tr, ImU32 col_br, ImU32 col_bl, float rounding = 0.0f, ImDrawFlags flags = 0, int subdivisions = 16);
+    IMGUI_API void  AddRectFilledRhidenRamp(const ImVec2& p_min, const ImVec2& p_max, const ImGuiRhidenRamp& ramp, bool vertical = true, float t_min = 0.0f, float t_max = 1.0f, float rounding = 0.0f, ImDrawFlags flags = 0, int subdivisions = 24, float alpha_mul = 1.0f);
+    IMGUI_API void  AddRectGlassRimRhiden(const ImVec2& p_min, const ImVec2& p_max, ImU32 col_top, ImU32 col_bottom, float rounding = 6.0f, float thickness = 1.5f, float glow_strength = 0.55f, float side_taper = 0.42f, float corner_glint = 0.45f, ImDrawFlags flags = 0);
+    IMGUI_API void  AddGlassCapsuleRhiden(const ImVec2& p_min, const ImVec2& p_max, float rounding = 0.0f, const ImGuiRhidenGlassStyle* style = NULL, ImDrawFlags flags = 0);
+    IMGUI_API void  AddRhidenMeshGradient(const ImVec2& p_min, const ImVec2& p_max, const ImGuiRhidenMeshPoint* points, int count, const ImGuiRhidenMeshStyle* style = NULL, ImDrawFlags flags = 0);
 
     // Image primitives
     // - Read FAQ to understand what ImTextureID/ImTextureRef are.

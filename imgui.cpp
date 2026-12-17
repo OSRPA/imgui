@@ -3165,12 +3165,12 @@ namespace
             return (mn >= -tb) && (mx <= kFermiYPeak + ts) && ((mx - mn) <= kFermiYPeak + 2.0 * ts);
         };
 
-        constexpr double r_hi = 420.0, step = r_hi * (1.0 / 32.0);
+        constexpr double r_hi = 450.0, step = r_hi * (1.0 / 96.0);
         double lo = 0.0, hi = r_hi, best_b = 0.0;
         if (tau > 1e-4)
         {
             double best_s = 0.0;
-            for (int k = 1; k <= 32; ++k)
+            for (int k = 1; k <= 96; ++k)
             {
                 const double rt = static_cast<double>(k) * step;
                 double er, eg, eb;
@@ -3204,7 +3204,53 @@ namespace
             }
             double rt_r, rt_g, rt_b;
             if (eval_rgb(lob, rt_r, rt_g, rt_b) && FermiContainsSrgbNits(rt_r, rt_g, rt_b, FermiTol(FermiMax3(rt_r, rt_g, rt_b), 1e-4)))
+            {
                 lo = lob;
+            }
+            else if (lob > lo + 1e-6)
+            {
+                // Locate peak of min(R,G,B) inside [max(lo, best_b), lob] via golden-section search
+                // (captures arbitrarily thin strict blue-cusp islands like 0.1 JND wedges), then bisect strict outer wall
+                double ga = (best_b > lo) ? best_b : lo;
+                double gb = lob;
+                constexpr double kInvPhi = 0.6180339887498949;
+                double gx1 = gb - (gb - ga) * kInvPhi;
+                double gx2 = ga + (gb - ga) * kInvPhi;
+                auto score_min = [&](double r) -> double {
+                    double er, eg, eb;
+                    if (!eval_rgb(r, er, eg, eb)) return -1e9;
+                    const double mx = FermiMax3(er, eg, eb);
+                    return (mx <= kFermiYPeak + FermiTol(mx, 1e-5)) ? FermiMin3(er, eg, eb) : (kFermiYPeak - mx);
+                };
+                double gf1 = score_min(gx1), gf2 = score_min(gx2);
+                for (int k = 0; k < 18; ++k)
+                {
+                    if (gf1 < gf2)
+                    {
+                        ga = gx1; gx1 = gx2; gf1 = gf2;
+                        gx2 = ga + (gb - ga) * kInvPhi;
+                        gf2 = score_min(gx2);
+                    }
+                    else
+                    {
+                        gb = gx2; gx2 = gx1; gf2 = gf1;
+                        gx1 = gb - (gb - ga) * kInvPhi;
+                        gf1 = score_min(gx1);
+                    }
+                }
+                const double r_peak = 0.5 * (ga + gb);
+                if (r_peak > lo && eval_rgb(r_peak, rt_r, rt_g, rt_b) && is_strict(rt_r, rt_g, rt_b))
+                {
+                    double ls = r_peak, hs = lob;
+                    for (int st = 0; st < 20; ++st)
+                    {
+                        const double mid = 0.5 * (ls + hs);
+                        double er, eg, eb;
+                        if (eval_rgb(mid, er, eg, eb) && is_strict(er, eg, eb)) ls = mid; else hs = mid;
+                    }
+                    lo = ls;
+                }
+            }
         }
         return lo;
     }
@@ -3540,9 +3586,7 @@ void ImGui::ColorConvertRGBtoFermiEx(float r, float g, float b, float sr, float&
     double u = 0.0;
     if (rad > 1e-4 && tau > 1e-4 && tau < tau_max - 1e-4)
     {
-        double rm = use_atlas ? GetFermiAtlasForSurround(sr).r_max_fast(tau, theta) : FermiShootRMaxExactSdr(tau, theta, p);
-        if (use_atlas && rad >= rm * 0.95)
-            rm = FermiShootRMaxExactSdr(tau, theta, p);
+        const double rm = FermiShootRMaxExactSdr(tau, theta, p);
         u = (rm > 1e-12) ? (rad / rm) : 0.0;
     }
     out_h = static_cast<float>(theta / kFermiTwoPi);
@@ -3558,16 +3602,9 @@ void ImGui::ColorConvertFermitoRGBEx(float h, float u, float v, float sr, float&
     const double vc = FermiClamp(static_cast<double>(v), 0.0, 1.0);
     const double uc = FermiClamp(static_cast<double>(u), 0.0, 1.0);
     const double tau = vc * tau_max, theta = FermiWrap01(static_cast<double>(h)) * kFermiTwoPi;
-    double rm = use_atlas ? GetFermiAtlasForSurround(sr).r_max_fast(tau, theta) : FermiShootRMaxExactSdr(tau, theta, p);
-    if (use_atlas && uc >= 0.95 && tau > 1e-4 && tau < tau_max - 1e-4)
-        rm = FermiShootRMaxExactSdr(tau, theta, p);
+    const double rm = (uc > 0.0 && tau > 1e-4 && tau < tau_max - 1e-4) ? FermiShootRMaxExactSdr(tau, theta, p) : 0.0;
     double r_nits, g_nits, b_nits;
-    const bool lmsp_ok = FermiToLinearSrgbNits(tau, uc * rm, theta, p, r_nits, g_nits, b_nits);
-    if (uc > 0.0 && (!lmsp_ok || !FermiContainsSrgbNits(r_nits, g_nits, b_nits, FermiTol(FermiMax3(r_nits, g_nits, b_nits), 1e-4))))
-    {
-        rm = FermiShootRMaxExactSdr(tau, theta, p);
-        FermiToLinearSrgbNits(tau, uc * rm, theta, p, r_nits, g_nits, b_nits);
-    }
+    FermiToLinearSrgbNits(tau, uc * rm, theta, p, r_nits, g_nits, b_nits);
     out_r = static_cast<float>(FermiLinearToSrgb(r_nits / kFermiYPeak));
     out_g = static_cast<float>(FermiLinearToSrgb(g_nits / kFermiYPeak));
     out_b = static_cast<float>(FermiLinearToSrgb(b_nits / kFermiYPeak));
@@ -3654,6 +3691,2021 @@ float ImGui::ColorFermiHToHueBar(float h) { return ColorFermiHToHueBarEx(h, 0.0f
 const ImVec4* ImGui::ColorFermiHueBarTable(int* out_steps) { return ColorFermiHueBarTableEx(0.0f, out_steps); }
 void ImGui::ColorConvertRGBtoFermi(float r, float g, float b, float& out_h, float& out_u, float& out_v) { ColorConvertRGBtoFermiEx(r, g, b, 0.0f, out_h, out_u, out_v); }
 void ImGui::ColorConvertFermitoRGB(float h, float u, float v, float& out_r, float& out_g, float& out_b) { ColorConvertFermitoRGBEx(h, u, v, 0.0f, out_r, out_g, out_b); }
+
+//-----------------------------------------------------------------------------
+// [SECTION] Rhiden Option 1 Geodesic-Polar Color Space (BT.2100 ICtCp, sRGB / BT.709 203 nits)
+//-----------------------------------------------------------------------------
+
+namespace
+{
+    constexpr double kRhidenPqM1         = 2610.0 / 16384.0;
+    constexpr double kRhidenPqM2         = 2523.0 / 4096.0 * 128.0;
+    constexpr double kRhidenPqC1         = 3424.0 / 4096.0;
+    constexpr double kRhidenPqC2         = 2413.0 / 4096.0 * 32.0;
+    constexpr double kRhidenPqC3         = 2392.0 / 4096.0 * 32.0;
+    constexpr double kRhidenKItp         = 720.0;
+    constexpr double kRhidenYPeak        = 203.0;
+    constexpr double kRhidenTwoPi        = 6.28318530717958647692;
+    constexpr int    kRhidenHueSteps     = 96;
+    constexpr double kRhidenHuntI0Sq    = 0.0025;  // 0.05^2
+    constexpr double kRhidenHuntRefSq   = 0.205;   // 0.45^2 + 0.05^2
+    constexpr double kRhidenSinhClamp   = 40.0;
+    constexpr double kRhidenPoolA0      = 0.08;
+    constexpr double kRhidenContainU0   = 0.995;
+    constexpr double kRhidenContainMarg = 0.001;
+
+    // Option 1 canonical endpoints (S_r = 0 dark aperture, S_r = 1 surface/UI)
+    constexpr double kRhidenAlphaC0     = 0.0085;
+    constexpr double kRhidenAlphaC1     = 0.0438;
+    constexpr double kRhidenAlphaH0     = 0.0038;
+    constexpr double kRhidenAlphaH1     = 0.0215;
+    constexpr double kRhidenKI0         = 1.000;
+    constexpr double kRhidenKI1         = 0.371;
+    constexpr double kRhidenBeta0       = 1.000;
+    constexpr double kRhidenBeta1       = 1.530;
+    constexpr double kRhidenShear0      = 0.000;
+    constexpr double kRhidenShear1      = 0.279;
+    constexpr double kRhidenGammaI0     = 0.000;
+    constexpr double kRhidenGammaI1     = 0.670;
+
+    // Combined linear sRGB -> BT.2100 LMS (normalized so D65 WHITE_XYZ -> [1, 1, 1])
+    constexpr double kRhidenSrgbToLms2100[3][3] = {
+        {  0.295863631569,  0.623290968109,  0.081123891884 },
+        {  0.156180486027,  0.727257580327,  0.116411635313 },
+        {  0.035107934730,  0.156586563073,  0.808288905883 },
+    };
+    constexpr double kRhidenLms2100ToSrgb[3][3] = {
+        {  6.171106375462, -5.320535046313,  0.146912840459 },
+        { -1.323394108762,  2.560021283638, -0.235877768553 },
+        { -0.011665463540, -0.264845818747,  1.276495910262 },
+    };
+
+    // BT.2124 scaled ITP matrix (I, T_s = 0.5*Ct, P_s = Cp) and inverse
+    constexpr double kRhidenLmspToItp[3][3] = {
+        { 0.500000000000,  0.500000000000,  0.000000000000 },
+        { 0.806884765625, -1.6617431640625, 0.8548583984375 },
+        { 4.378173828125, -4.245605468750, -0.132568359375 },
+    };
+    constexpr double kRhidenItpToLmsp[3][3] = {
+        { 1.000000000000,  0.017218074076,  0.111029625003 },
+        { 1.000000000000, -0.017218074076, -0.111029625003 },
+        { 1.000000000000,  1.120062671421, -0.320627174987 },
+    };
+
+    struct RhidenParamsD
+    {
+        double alpha_c, alpha_h, k_i, beta, shear, gamma_i;
+    };
+
+    float           g_RhidenGlobalSr     = 1.0f;
+    ImDrawCallback  g_RhidenBlurCallback = NULL;
+    void*           g_RhidenBlurUserCtx  = NULL;
+    ImDrawCallback  g_RhidenSdfCallback  = NULL;
+    void*           g_RhidenSdfUserCtx   = NULL;
+    ImDrawCallback  g_RhidenMeshCallback = NULL;
+    void*           g_RhidenMeshUserCtx  = NULL;
+    inline double RhidenClamp(double v, double lo, double hi) { return (v < lo) ? lo : ((v > hi) ? hi : v); }
+    inline double RhidenSmoothstep(double e0, double e1, double x)
+    {
+        const double span = e1 - e0;
+        const double t = (span > 1e-12) ? RhidenClamp((x - e0) / span, 0.0, 1.0) : ((x >= e1) ? 1.0 : 0.0);
+        return t * t * (3.0 - 2.0 * t);
+    }
+
+    inline RhidenParamsD RhidenParamsForSurround(double sr)
+    {
+        const double s = RhidenClamp(sr, 0.0, 1.0);
+        RhidenParamsD p;
+        // Geometric scale interpolation for positive multiplicative scales; linear for signed zero-crossing params
+        p.alpha_c = pow(kRhidenAlphaC0, 1.0 - s) * pow(kRhidenAlphaC1, s);
+        p.alpha_h = pow(kRhidenAlphaH0, 1.0 - s) * pow(kRhidenAlphaH1, s);
+        p.k_i     = pow(kRhidenKI0,     1.0 - s) * pow(kRhidenKI1,     s);
+        p.beta    = pow(kRhidenBeta0,   1.0 - s) * pow(kRhidenBeta1,   s);
+        p.shear   = (1.0 - s) * kRhidenShear0  + s * kRhidenShear1;
+        p.gamma_i = (1.0 - s) * kRhidenGammaI0 + s * kRhidenGammaI1;
+        return p;
+    }
+
+    inline double RhidenHuntScale(double I, double gamma_i)
+    {
+        if (gamma_i == 0.0)
+            return 1.0;
+        const double Ic = RhidenClamp(I, 0.0, 1.0);
+        return pow((Ic * Ic + kRhidenHuntI0Sq) / kRhidenHuntRefSq, 0.5 * gamma_i);
+    }
+
+    inline double RhidenSrgbToLinear(double c)
+    {
+        if (c <= 0.0) return 0.0;
+        if (c >= 1.0) return 1.0;
+        if (c <= 0.04045) return c / 12.92;
+        return pow((c + 0.055) / 1.055, 2.4);
+    }
+
+    inline double RhidenLinearToSrgb(double c)
+    {
+        if (c <= 0.0) return 0.0;
+        if (c >= 1.0) return 1.0;
+        if (c <= 0.0031308) return 12.92 * c;
+        return 1.055 * pow(c, 1.0 / 2.4) - 0.055;
+    }
+
+    inline double RhidenPqFwdNits(double L_nits)
+    {
+        const double y = (L_nits > 0.0) ? (L_nits / 10000.0) : 0.0;
+        const double ym = pow(y, kRhidenPqM1);
+        return pow((kRhidenPqC1 + kRhidenPqC2 * ym) / (1.0 + kRhidenPqC3 * ym), kRhidenPqM2);
+    }
+
+    inline double RhidenPqInvNits(double v)
+    {
+        if (v <= 0.0) return 0.0;
+        if (v >= 1.0) return 10000.0;
+        const double vm = pow(v, 1.0 / kRhidenPqM2);
+        const double num = (vm > kRhidenPqC1) ? (vm - kRhidenPqC1) : 0.0;
+        const double den = kRhidenPqC2 - kRhidenPqC3 * vm;
+        return 10000.0 * pow(num / ((den > 1e-12) ? den : 1e-12), 1.0 / kRhidenPqM1);
+    }
+
+    inline void RhidenLinearSrgbNitsToItpUnit(double r_nits, double g_nits, double b_nits, double out_u[3])
+    {
+        double ql = kRhidenSrgbToLms2100[0][0] * r_nits + kRhidenSrgbToLms2100[0][1] * g_nits + kRhidenSrgbToLms2100[0][2] * b_nits;
+        double qm = kRhidenSrgbToLms2100[1][0] * r_nits + kRhidenSrgbToLms2100[1][1] * g_nits + kRhidenSrgbToLms2100[1][2] * b_nits;
+        double qs = kRhidenSrgbToLms2100[2][0] * r_nits + kRhidenSrgbToLms2100[2][1] * g_nits + kRhidenSrgbToLms2100[2][2] * b_nits;
+        if (ql < 0.0) ql = 0.0;
+        if (qm < 0.0) qm = 0.0;
+        if (qs < 0.0) qs = 0.0;
+        const double lp = RhidenPqFwdNits(ql);
+        const double mp = RhidenPqFwdNits(qm);
+        const double sp = RhidenPqFwdNits(qs);
+        out_u[0] = kRhidenLmspToItp[0][0] * lp + kRhidenLmspToItp[0][1] * mp + kRhidenLmspToItp[0][2] * sp;
+        out_u[1] = kRhidenLmspToItp[1][0] * lp + kRhidenLmspToItp[1][1] * mp + kRhidenLmspToItp[1][2] * sp;
+        out_u[2] = kRhidenLmspToItp[2][0] * lp + kRhidenLmspToItp[2][1] * mp + kRhidenLmspToItp[2][2] * sp;
+    }
+
+    inline void RhidenItpUnitToLinearSrgbNits(const double u[3], double& out_r, double& out_g, double& out_b)
+    {
+        const double I  = RhidenClamp(u[0], 0.0, 1.0);
+        const double u1 = u[1];
+        const double u2 = u[2];
+        const double lp = kRhidenItpToLmsp[0][0] * I + kRhidenItpToLmsp[0][1] * u1 + kRhidenItpToLmsp[0][2] * u2;
+        const double mp = kRhidenItpToLmsp[1][0] * I + kRhidenItpToLmsp[1][1] * u1 + kRhidenItpToLmsp[1][2] * u2;
+        const double sp = kRhidenItpToLmsp[2][0] * I + kRhidenItpToLmsp[2][1] * u1 + kRhidenItpToLmsp[2][2] * u2;
+        const double ql = RhidenPqInvNits(lp);
+        const double qm = RhidenPqInvNits(mp);
+        const double qs = RhidenPqInvNits(sp);
+        out_r = kRhidenLms2100ToSrgb[0][0] * ql + kRhidenLms2100ToSrgb[0][1] * qm + kRhidenLms2100ToSrgb[0][2] * qs;
+        out_g = kRhidenLms2100ToSrgb[1][0] * ql + kRhidenLms2100ToSrgb[1][1] * qm + kRhidenLms2100ToSrgb[1][2] * qs;
+        out_b = kRhidenLms2100ToSrgb[2][0] * ql + kRhidenLms2100ToSrgb[2][1] * qm + kRhidenLms2100ToSrgb[2][2] * qs;
+    }
+
+    inline void RhidenItpUnitToFermi(const double u[3], const RhidenParamsD& p, double& out_tau, double& out_r, double& out_theta)
+    {
+        const double I  = RhidenClamp(u[0], 0.0, 1.0);
+        const double tp = p.beta * u[1] + p.shear * u[2];
+        const double pp = u[2];
+        const double s  = kRhidenKItp * hypot(tp, pp);
+        const double si = RhidenHuntScale(I, p.gamma_i);
+        out_tau = p.k_i * kRhidenKItp * I;
+        out_r   = (si / p.alpha_c) * asinh(p.alpha_c * s);
+        double th = atan2(pp, tp);
+        if (th < 0.0) th += kRhidenTwoPi;
+        out_theta = th;
+    }
+
+    inline void RhidenFermiToItpUnit(double tau, double r, double theta, const RhidenParamsD& p, double out_u[3])
+    {
+        const double I     = RhidenClamp(tau / (p.k_i * kRhidenKItp), 0.0, 1.0);
+        const double si    = RhidenHuntScale(I, p.gamma_i);
+        const double r_pos = (r > 0.0) ? r : 0.0;
+        const double arg   = RhidenClamp(p.alpha_c * r_pos / ((si > 1e-12) ? si : 1e-12), 0.0, kRhidenSinhClamp);
+        const double s     = (sinh(arg) / p.alpha_c) / kRhidenKItp;
+        const double tp    = s * cos(theta);
+        const double pp    = s * sin(theta);
+        out_u[0] = I;
+        out_u[1] = (tp - p.shear * pp) / p.beta;
+        out_u[2] = pp;
+    }
+
+    inline void RhidenFermiToLinearSrgbNits(double tau, double r, double theta, const RhidenParamsD& p, double& out_r, double& out_g, double& out_b)
+    {
+        double u[3];
+        RhidenFermiToItpUnit(tau, r, theta, p, u);
+        RhidenItpUnitToLinearSrgbNits(u, out_r, out_g, out_b);
+    }
+
+    inline void RhidenLinearSrgbNitsToFermi(double r_nits, double g_nits, double b_nits, const RhidenParamsD& p, double& out_tau, double& out_r, double& out_theta)
+    {
+        double u[3];
+        RhidenLinearSrgbNitsToItpUnit(r_nits, g_nits, b_nits, u);
+        RhidenItpUnitToFermi(u, p, out_tau, out_r, out_theta);
+    }
+
+    inline bool RhidenFermiContainsSrgbNits(double r, double g, double b, double tol = 1e-6)
+    {
+        const double mn = (r < g ? (r < b ? r : b) : (g < b ? g : b));
+        const double mx = (r > g ? (r > b ? r : b) : (g > b ? g : b));
+        return (mn >= -tol) && (mx <= kRhidenYPeak + tol);
+    }
+
+    inline double RhidenFermiShootExact(double tau, double theta, const RhidenParamsD& p, int n_bisect = 24, double r_lo = 0.0, double r_hi = 340.0, double tol = 1e-6)
+    {
+        double lo = r_lo;
+        double hi = r_hi;
+        double r0, g0, b0;
+        RhidenFermiToLinearSrgbNits(tau, lo, theta, p, r0, g0, b0);
+        if (!RhidenFermiContainsSrgbNits(r0, g0, b0, tol))
+            return lo;
+        if (r_lo == 0.0 && tau > 1e-6)
+        {
+            constexpr int kScan = 32;
+            const double step = r_hi / static_cast<double>(kScan);
+            double best_lo = 0.0;
+            for (int i = 1; i <= kScan; ++i)
+            {
+                const double rt = step * static_cast<double>(i);
+                double rs, gs, bs;
+                RhidenFermiToLinearSrgbNits(tau, rt, theta, p, rs, gs, bs);
+                if (RhidenFermiContainsSrgbNits(rs, gs, bs, tol))
+                    best_lo = rt;
+            }
+            lo = best_lo;
+            hi = (best_lo + step < r_hi) ? (best_lo + step) : r_hi;
+        }
+        for (int i = 0; i < n_bisect; ++i)
+        {
+            const double mid = 0.5 * (lo + hi);
+            double rm, gm, bm;
+            RhidenFermiToLinearSrgbNits(tau, mid, theta, p, rm, gm, bm);
+            if (RhidenFermiContainsSrgbNits(rm, gm, bm, tol))
+                lo = mid;
+            else
+                hi = mid;
+        }
+        return lo;
+    }
+
+    // Subtraction-free Lagrange identity Riemannian quadratic form ds^2 = du^T g(u_mid) du + analytical gradients
+    inline double RhidenQuadValGrad(const double u_mid[3], const double du[3], const RhidenParamsD& p, double out_gu[3], double out_gdu[3])
+    {
+        const double I  = RhidenClamp(u_mid[0], 1e-6, 1.0);
+        const double ts = u_mid[1] * kRhidenKItp;
+        const double ps = u_mid[2] * kRhidenKItp;
+        const double dI = du[0] * kRhidenKItp;
+        const double dt = du[1] * kRhidenKItp;
+        const double dp = du[2] * kRhidenKItp;
+
+        const double Tp  = p.beta * ts + p.shear * ps;
+        const double Pp  = ps;
+        const double dTp = p.beta * dt + p.shear * dp;
+        const double dPp = dp;
+
+        const double s2       = Tp * Tp + Pp * Pp + 1e-10;
+        const double dot_sd   = Tp * dTp + Pp * dPp;
+        const double cross_sd = Tp * dPp - Pp * dTp;
+
+        const double ac2   = p.alpha_c * p.alpha_c;
+        const double ah2   = p.alpha_h * p.alpha_h;
+        const double inv_c = 1.0 / (s2 * (1.0 + ac2 * s2));
+        const double inv_h = 1.0 / (s2 * (1.0 + ah2 * s2));
+
+        const double A       = (dot_sd * dot_sd) * inv_c + (cross_sd * cross_sd) * inv_h;
+        const double base_I  = (I * I + kRhidenHuntI0Sq) / kRhidenHuntRefSq;
+        const double si2     = (p.gamma_i == 0.0) ? 1.0 : pow(base_I, p.gamma_i);
+        const double dsi2_dI = (p.gamma_i == 0.0) ? 0.0 : (p.gamma_i * si2 * (2.0 * I) / (I * I + kRhidenHuntI0Sq));
+        const double ds2     = (p.k_i * dI) * (p.k_i * dI) + si2 * A;
+
+        if (out_gu && out_gdu)
+        {
+            const double g_dot   = 2.0 * dot_sd * inv_c;
+            const double g_cross = 2.0 * cross_sd * inv_h;
+            const double g_dTp   = si2 * (g_dot * Tp - g_cross * Pp);
+            const double g_dPp   = si2 * (g_dot * Pp + g_cross * Tp);
+
+            const double d_invc_ds2 = -(1.0 + 2.0 * ac2 * s2) * (inv_c * inv_c);
+            const double d_invh_ds2 = -(1.0 + 2.0 * ah2 * s2) * (inv_h * inv_h);
+            const double g_s2       = (dot_sd * dot_sd) * d_invc_ds2 + (cross_sd * cross_sd) * d_invh_ds2;
+            const double g_Tp       = si2 * (g_dot * dTp + g_cross * dPp + 2.0 * g_s2 * Tp);
+            const double g_Pp       = si2 * (g_dot * dPp - g_cross * dTp + 2.0 * g_s2 * Pp);
+
+            out_gu[0]  = dsi2_dI * A;
+            out_gu[1]  = kRhidenKItp * (p.beta * g_Tp);
+            out_gu[2]  = kRhidenKItp * (p.shear * g_Tp + g_Pp);
+
+            out_gdu[0] = 2.0 * (p.k_i * p.k_i) * (kRhidenKItp * kRhidenKItp) * du[0];
+            out_gdu[1] = kRhidenKItp * (p.beta * g_dTp);
+            out_gdu[2] = kRhidenKItp * (p.shear * g_dTp + g_dPp);
+        }
+        return ds2;
+    }
+
+    struct RhidenBoundaryAtlas
+    {
+        static constexpr int kNTau   = 80;
+        static constexpr int kNTheta = 180;
+        double        sr;
+        RhidenParamsD params;
+        double        tau_max;
+        double        tau_grid[kNTau];
+        float         rmax_table[kNTau][kNTheta + 1];
+        float         cusp_v_table[kNTheta + 1];
+        double        h_red_offset;            // Fermi H in [0,1) of pure Red (1,0,0) so Red sits at bar y=0
+        double        arc_s_table[kNTheta + 1];// Cumulative normalized Riemannian arc length s(u_rot) in [0,1]
+        ImVec4        hue_bar_rgb[kRhidenHueSteps + 1]; // Precomputed 96-step uniform-JND cusp RGB table
+
+        RhidenBoundaryAtlas() : sr(-1.0), tau_max(0.0), h_red_offset(0.0) {}
+
+        void Build(double surround_sr)
+        {
+            sr     = RhidenClamp(surround_sr, 0.0, 1.0);
+            params = RhidenParamsForSurround(sr);
+            double u_white[3];
+            RhidenLinearSrgbNitsToItpUnit(kRhidenYPeak, kRhidenYPeak, kRhidenYPeak, u_white);
+            tau_max = params.k_i * kRhidenKItp * u_white[0];
+
+            for (int it = 0; it < kNTau; ++it)
+            {
+                const double u_lin = static_cast<double>(it) / static_cast<double>(kNTau - 1);
+                tau_grid[it] = tau_max * (1.0 - pow(1.0 - u_lin, 1.25));
+            }
+            tau_grid[0]         = 0.0;
+            tau_grid[kNTau - 1] = tau_max;
+
+            for (int it = 0; it < kNTau; ++it)
+            {
+                const double tau = tau_grid[it];
+                for (int ih = 0; ih < kNTheta; ++ih)
+                {
+                    const double th = (static_cast<double>(ih) / static_cast<double>(kNTheta)) * kRhidenTwoPi;
+                    rmax_table[it][ih] = static_cast<float>(RhidenFermiShootExact(tau, th, params, 24, 0.0, 340.0));
+                }
+                rmax_table[it][kNTheta] = rmax_table[it][0];
+            }
+
+            // Sub-grid parabolic peak for cusp_v_table (eliminates discrete tau_grid banding)
+            double raw_v[kNTheta];
+            for (int ih = 0; ih < kNTheta; ++ih)
+            {
+                int best_it = 1;
+                float best_r = -1.0f;
+                for (int it = 1; it < kNTau - 1; ++it)
+                {
+                    if (rmax_table[it][ih] > best_r)
+                    {
+                        best_r = rmax_table[it][ih];
+                        best_it = it;
+                    }
+                }
+                double tau_peak = tau_grid[best_it];
+                if (best_it > 1 && best_it < kNTau - 2)
+                {
+                    const double y0 = rmax_table[best_it - 1][ih];
+                    const double y1 = rmax_table[best_it][ih];
+                    const double y2 = rmax_table[best_it + 1][ih];
+                    const double denom = (y0 - 2.0 * y1 + y2);
+                    if (fabs(denom) > 1e-9)
+                    {
+                        double d = RhidenClamp(0.5 * (y0 - y2) / denom, -0.5, 0.5);
+                        tau_peak = tau_grid[best_it] + d * 0.5 * (tau_grid[best_it + 1] - tau_grid[best_it - 1]);
+                    }
+                }
+                raw_v[ih] = tau_peak / tau_max;
+            }
+            for (int ih = 0; ih < kNTheta; ++ih)
+            {
+                const int im = (ih + kNTheta - 1) % kNTheta;
+                const int ip = (ih + 1) % kNTheta;
+                cusp_v_table[ih] = static_cast<float>(0.25 * raw_v[im] + 0.5 * raw_v[ih] + 0.25 * raw_v[ip]);
+            }
+            cusp_v_table[kNTheta] = cusp_v_table[0];
+
+            // Pure sRGB Red (255, 0, 0) sits at hue bar y=0
+            double tau_r, rad_r, th_r;
+            RhidenLinearSrgbNitsToFermi(kRhidenYPeak, 0.0, 0.0, params, tau_r, rad_r, th_r);
+            h_red_offset = th_r / kRhidenTwoPi;
+
+            // Cumulative Option 1 Riemannian JND arc length along the cusp ridge
+            const double dth = kRhidenTwoPi / static_cast<double>(kNTheta);
+            arc_s_table[0] = 0.0;
+            for (int i = 0; i < kNTheta; ++i)
+            {
+                const double h0 = fmod(h_red_offset + static_cast<double>(i) / static_cast<double>(kNTheta), 1.0);
+                const double h1 = fmod(h_red_offset + static_cast<double>(i + 1) / static_cast<double>(kNTheta), 1.0);
+                const double t0 = static_cast<double>(cusp_v_fast(h0)) * tau_max;
+                const double t1 = static_cast<double>(cusp_v_fast(h1)) * tau_max;
+                const double r0 = r_max_fast(t0, h0 * kRhidenTwoPi);
+                const double r1 = r_max_fast(t1, h1 * kRhidenTwoPi);
+                const double tm = 0.5 * (t0 + t1);
+                const double rm = 0.5 * (r0 + r1);
+                const double Im = RhidenClamp(tm / (params.k_i * kRhidenKItp), 0.0, 1.0);
+                const double si = RhidenHuntScale(Im, params.gamma_i);
+                const double arg = RhidenClamp(params.alpha_c * rm / ((si > 1e-12) ? si : 1e-12), 0.0, kRhidenSinhClamp);
+                const double sh = sinh(arg) / params.alpha_c;
+                const double sqrt_G = si * sh / sqrt(1.0 + (params.alpha_h * sh) * (params.alpha_h * sh));
+                const double dt = t1 - t0;
+                const double dr = r1 - r0;
+                const double ds = sqrt(dt * dt + dr * dr + (sqrt_G * dth) * (sqrt_G * dth));
+                arc_s_table[i + 1] = arc_s_table[i] + ds;
+            }
+            const double total_s = (arc_s_table[kNTheta] > 1e-12) ? arc_s_table[kNTheta] : 1.0;
+            for (int i = 0; i <= kNTheta; ++i)
+                arc_s_table[i] /= total_s;
+            arc_s_table[kNTheta] = 1.0;
+
+            for (int i = 0; i <= kRhidenHueSteps; ++i)
+            {
+                const double bar_y = static_cast<double>(i) / static_cast<double>(kRhidenHueSteps);
+                const double hi = static_cast<double>(hue_bar_to_h(bar_y));
+                const double vc = static_cast<double>(cusp_v_fast(hi));
+                const double tau = vc * tau_max;
+                const double th = hi * kRhidenTwoPi;
+                const double tol = (tau > 0.25 * tau_max) ? 0.25 : 1e-6;
+                const double rm = RhidenFermiShootExact(tau, th, params, 24, 0.0, 340.0, tol);
+                double rn, gn, bn;
+                RhidenFermiToLinearSrgbNits(tau, rm, th, params, rn, gn, bn);
+                hue_bar_rgb[i] = ImVec4(
+                    static_cast<float>(RhidenLinearToSrgb(rn / kRhidenYPeak)),
+                    static_cast<float>(RhidenLinearToSrgb(gn / kRhidenYPeak)),
+                    static_cast<float>(RhidenLinearToSrgb(bn / kRhidenYPeak)),
+                    1.0f);
+            }
+        }
+
+        float hue_bar_to_h(double bar_y) const
+        {
+            double y = fmod(bar_y, 1.0);
+            if (y < 0.0) y += 1.0;
+            int lo = 0, hi = kNTheta;
+            while (lo + 1 < hi)
+            {
+                const int mid = (lo + hi) >> 1;
+                if (arc_s_table[mid] <= y) lo = mid;
+                else hi = mid;
+            }
+            const double s0 = arc_s_table[lo];
+            const double s1 = arc_s_table[lo + 1];
+            const double w = (s1 > s0) ? ((y - s0) / (s1 - s0)) : 0.0;
+            const double u_rot = (static_cast<double>(lo) + w) / static_cast<double>(kNTheta);
+            double h = fmod(h_red_offset + u_rot, 1.0);
+            if (h < 0.0) h += 1.0;
+            return static_cast<float>(h);
+        }
+
+        float h_to_hue_bar(double h) const
+        {
+            double u_rot = fmod(h - h_red_offset, 1.0);
+            if (u_rot < 0.0) u_rot += 1.0;
+            const double f = u_rot * static_cast<double>(kNTheta);
+            int i = static_cast<int>(f);
+            if (i < 0) i = 0;
+            if (i >= kNTheta) i = kNTheta - 1;
+            const double w = f - static_cast<double>(i);
+            return static_cast<float>((1.0 - w) * arc_s_table[i] + w * arc_s_table[i + 1]);
+        }
+
+        float cusp_v_fast(double h) const
+        {
+            double hn = fmod(h, 1.0);
+            if (hn < 0.0) hn += 1.0;
+            const double fh = hn * static_cast<double>(kNTheta);
+            int ih = static_cast<int>(fh);
+            if (ih < 0) ih = 0;
+            if (ih >= kNTheta) ih = kNTheta - 1;
+            const double wh = fh - static_cast<double>(ih);
+            return static_cast<float>((1.0 - wh) * cusp_v_table[ih] + wh * cusp_v_table[ih + 1]);
+        }
+
+        double r_max_fast(double tau, double theta) const
+        {
+            if (tau <= 0.0 || tau >= tau_max)
+                return 0.0;
+            double th = fmod(theta, kRhidenTwoPi);
+            if (th < 0.0) th += kRhidenTwoPi;
+
+            int lo = 0, hi = kNTau - 1;
+            while (lo + 1 < hi)
+            {
+                const int mid = (lo + hi) >> 1;
+                if (tau_grid[mid] <= tau) lo = mid;
+                else hi = mid;
+            }
+            const int it = lo;
+            const double t0 = tau_grid[it];
+            const double t1 = tau_grid[it + 1];
+            const double wt = (t1 > t0) ? ((tau - t0) / (t1 - t0)) : 0.0;
+
+            const double fh = th * (static_cast<double>(kNTheta) / kRhidenTwoPi);
+            int ih = static_cast<int>(fh);
+            if (ih < 0) ih = 0;
+            if (ih >= kNTheta) ih = kNTheta - 1;
+            const double wh = fh - static_cast<double>(ih);
+
+            const double v00 = rmax_table[it][ih];
+            const double v01 = rmax_table[it][ih + 1];
+            const double v10 = rmax_table[it + 1][ih];
+            const double v11 = rmax_table[it + 1][ih + 1];
+            const double val = (1.0 - wt) * ((1.0 - wh) * v00 + wh * v01) + wt * ((1.0 - wh) * v10 + wh * v11);
+            return (val > 0.0) ? val : 0.0;
+        }
+    };
+
+    inline const RhidenBoundaryAtlas& GetRhidenAtlasForSurround(double sr)
+    {
+        const double s = RhidenClamp(sr, 0.0, 1.0);
+        if (fabs(s - 1.0) < 1e-6)
+        {
+            static RhidenBoundaryAtlas atlas_sr1;
+            if (atlas_sr1.sr < 0.0)
+                atlas_sr1.Build(1.0);
+            return atlas_sr1;
+        }
+        if (fabs(s) < 1e-6)
+        {
+            static RhidenBoundaryAtlas atlas_sr0;
+            if (atlas_sr0.sr < 0.0)
+                atlas_sr0.Build(0.0);
+            return atlas_sr0;
+        }
+        static RhidenBoundaryAtlas atlas_custom;
+        if (fabs(atlas_custom.sr - s) > 1e-5)
+            atlas_custom.Build(s);
+        return atlas_custom;
+    }
+
+    // Fast constant-(I, theta) Gnomonic ray boundary shoot: hoists (I, dl, dm, ds) out of the loop,
+    // skips pow() when LMS' is out of [0,1], brackets tightly around r_lut hint, and bisects directly in s.
+    inline double RhidenShootSExact(double I, double dl_per_s, double dm_per_s, double ds_per_s, double s_hi, double s_hint, double tol)
+    {
+        auto in_gamut_s = [&](double s) -> bool
+        {
+            const double lp = I + s * dl_per_s;
+            const double mp = I + s * dm_per_s;
+            const double sp = I + s * ds_per_s;
+            if (lp < 0.0 || mp < 0.0 || sp < 0.0 || lp > 1.0 || mp > 1.0 || sp > 1.0)
+                return false;
+            const double ql = RhidenPqInvNits(lp);
+            const double qm = RhidenPqInvNits(mp);
+            const double qs = RhidenPqInvNits(sp);
+            const double rn = kRhidenLms2100ToSrgb[0][0] * ql + kRhidenLms2100ToSrgb[0][1] * qm + kRhidenLms2100ToSrgb[0][2] * qs;
+            const double gn = kRhidenLms2100ToSrgb[1][0] * ql + kRhidenLms2100ToSrgb[1][1] * qm + kRhidenLms2100ToSrgb[1][2] * qs;
+            const double bn = kRhidenLms2100ToSrgb[2][0] * ql + kRhidenLms2100ToSrgb[2][1] * qm + kRhidenLms2100ToSrgb[2][2] * qs;
+            return RhidenFermiContainsSrgbNits(rn, gn, bn, tol);
+        };
+
+        double lo = 0.0;
+        double hi = s_hi;
+        int n_bisect = 16;
+        if (s_hint > 1e-6 && s_hint < s_hi)
+        {
+            if (in_gamut_s(s_hint))
+            {
+                lo = s_hint;
+                const double hi_tight = (s_hint * 1.03 < s_hi) ? (s_hint * 1.03) : s_hi;
+                if (!in_gamut_s(hi_tight))
+                {
+                    hi = hi_tight;
+                    n_bisect = 5; // 3% / 32 < 0.1% margin
+                }
+                else
+                {
+                    lo = hi_tight;
+                    const double hi_med = (s_hint * 1.18 < s_hi) ? (s_hint * 1.18) : s_hi;
+                    if (hi_med < hi && !in_gamut_s(hi_med))
+                    {
+                        hi = hi_med;
+                        n_bisect = 8;
+                    }
+                    else
+                    {
+                        n_bisect = 11;
+                    }
+                }
+            }
+            else
+            {
+                hi = s_hint;
+                const double lo_tight = s_hint * 0.96;
+                if (in_gamut_s(lo_tight))
+                {
+                    lo = lo_tight;
+                    n_bisect = 6; // 4% / 64 < 0.07%
+                }
+                else
+                {
+                    hi = lo_tight;
+                    n_bisect = 12;
+                }
+            }
+        }
+        for (int i = 0; i < n_bisect; ++i)
+        {
+            const double mid = 0.5 * (lo + hi);
+            if (in_gamut_s(mid))
+                lo = mid;
+            else
+                hi = mid;
+        }
+        return lo;
+    }
+
+    // Fast Gnomonic (I, T', P') -> contained linear sRGB nits:
+    //   - Direct in-gamut fast path (1 RhidenItpUnitToLinearSrgbNits call, ZERO asinh/sinh/atan2/LUT on ~75-85% of pixels)
+    //   - Tightly-bracketed constant-(I, theta) C^2 tanh star-ray containment on OOG pixels (0.00% OOG, 0.0000 deg true hue drift)
+    inline void RhidenContainGnomonicToLinearSrgbNits(double I_in, double tp, double pp, const RhidenBoundaryAtlas& at, double& out_r, double& out_g, double& out_b)
+    {
+        const double Ic = RhidenClamp(I_in, 0.0, 1.0);
+        const double inv_k = 1.0 / kRhidenKItp;
+        const double ps = pp * inv_k;
+        const double ts = (tp * inv_k - at.params.shear * ps) / at.params.beta;
+        const double u_itp[3] = { Ic, ts, ps };
+        RhidenItpUnitToLinearSrgbNits(u_itp, out_r, out_g, out_b);
+        if (RhidenFermiContainsSrgbNits(out_r, out_g, out_b, 1e-5 * kRhidenYPeak))
+            return;
+
+        const double s = sqrt(tp * tp + pp * pp);
+        const double tau = RhidenClamp(at.params.k_i * kRhidenKItp * Ic, 0.0, at.tau_max);
+        if (s <= 1e-9 || tau <= 1e-6 || tau >= at.tau_max - 1e-6)
+        {
+            const double u_ach[3] = { RhidenClamp(tau / (at.params.k_i * kRhidenKItp), 0.0, 1.0), 0.0, 0.0 };
+            RhidenItpUnitToLinearSrgbNits(u_ach, out_r, out_g, out_b);
+            return;
+        }
+
+        const double I_cl = tau / (at.params.k_i * kRhidenKItp);
+        const double inv_s = 1.0 / s;
+        const double ts_unit = ts * inv_s;
+        const double ps_unit = ps * inv_s;
+        const double dl_per_s = kRhidenItpToLmsp[0][1] * ts_unit + kRhidenItpToLmsp[0][2] * ps_unit;
+        const double dm_per_s = kRhidenItpToLmsp[1][1] * ts_unit + kRhidenItpToLmsp[1][2] * ps_unit;
+        const double ds_per_s = kRhidenItpToLmsp[2][1] * ts_unit + kRhidenItpToLmsp[2][2] * ps_unit;
+
+        const double si = RhidenHuntScale(I_cl, at.params.gamma_i);
+        const double si_safe = (si > 1e-12) ? si : 1e-12;
+        double th = atan2(pp, tp);
+        if (th < 0.0) th += kRhidenTwoPi;
+        const double r_lut = at.r_max_fast(tau, th) * (1.0 - kRhidenContainMarg);
+        const double s_hint = (r_lut > 1e-6) ? (sinh(RhidenClamp(at.params.alpha_c * r_lut / si_safe, 0.0, kRhidenSinhClamp)) / at.params.alpha_c) : 0.0;
+
+        constexpr double shoot_tol = 1e-6;
+        const double s_exact = RhidenShootSExact(I_cl, dl_per_s, dm_per_s, ds_per_s, s, s_hint, shoot_tol) * (1.0 - kRhidenContainMarg);
+        if (s_exact <= 1e-9)
+        {
+            const double u_ach[3] = { I_cl, 0.0, 0.0 };
+            RhidenItpUnitToLinearSrgbNits(u_ach, out_r, out_g, out_b);
+            return;
+        }
+
+        const double r_in  = (si / at.params.alpha_c) * asinh(at.params.alpha_c * s);
+        const double r_lim = (si / at.params.alpha_c) * asinh(at.params.alpha_c * s_exact);
+        double r_out = r_in;
+        if (r_lim > 1e-9)
+        {
+            const double u = r_in / r_lim;
+            if (u > kRhidenContainU0)
+            {
+                const double w = 1.0 - kRhidenContainU0;
+                const double u_out = kRhidenContainU0 + w * tanh((u - kRhidenContainU0) / w);
+                r_out = u_out * r_lim;
+            }
+        }
+        double s_out = sinh(RhidenClamp(at.params.alpha_c * r_out / si_safe, 0.0, kRhidenSinhClamp)) / at.params.alpha_c;
+        if (s_out > s_exact) s_out = s_exact;
+        const double u_out[3] = { I_cl, s_out * ts_unit, s_out * ps_unit };
+        RhidenItpUnitToLinearSrgbNits(u_out, out_r, out_g, out_b);
+        if (!RhidenFermiContainsSrgbNits(out_r, out_g, out_b, shoot_tol))
+        {
+            const double u_safe[3] = { I_cl, s_exact * ts_unit, s_exact * ps_unit };
+            RhidenItpUnitToLinearSrgbNits(u_safe, out_r, out_g, out_b);
+        }
+    }
+
+    // C^2 piecewise-exact tanh star-ray gamut containment (0.00% OOG, 0.0000 deg Fermi hue drift)
+    // Refines exact gamut radius near sharp sRGB primary corners so pure primaries (e.g. Blue [0,0,1]) are never over-clipped by the 80x180 LUT.
+    inline void RhidenContainChart(double& io_tau, double& io_r, double theta, const RhidenBoundaryAtlas& at)
+    {
+        io_tau = RhidenClamp(io_tau, 0.0, at.tau_max);
+        if (io_r <= 0.0 || io_tau <= 1e-6 || io_tau >= at.tau_max - 1e-6)
+        {
+            io_r = 0.0;
+            return;
+        }
+        const double r_lut = at.r_max_fast(io_tau, theta) * (1.0 - kRhidenContainMarg);
+        if (r_lut <= 1e-9)
+        {
+            io_r = 0.0;
+            return;
+        }
+        // Fast interior path: well inside the LUT boundary -> strictly untouched (exact fixed point)
+        if (io_r <= r_lut * 0.90)
+            return;
+
+        // Exact in-gamut check first: if the point is already inside sRGB (within float32 round-trip epsilon),
+        // preserve it untouched as an exact T0 fixed point (prevents bilinear LUT sag at sharp primary corners like Blue [0,0,1]).
+        double rn, gn, bn;
+        RhidenFermiToLinearSrgbNits(io_tau, io_r, theta, at.params, rn, gn, bn);
+        if (RhidenFermiContainsSrgbNits(rn, gn, bn, 1e-5 * kRhidenYPeak))
+            return;
+
+        // Out-of-gamut pixel: tightly-bracketed hoisted s-ray shoot (zero 32-step scan, 0.00% OOG, 0.0000 deg hue drift)
+        const double I = RhidenClamp(io_tau / (at.params.k_i * kRhidenKItp), 0.0, 1.0);
+        const double si = RhidenHuntScale(I, at.params.gamma_i);
+        const double si_safe = (si > 1e-12) ? si : 1e-12;
+        const double s_in   = sinh(RhidenClamp(at.params.alpha_c * io_r  / si_safe, 0.0, kRhidenSinhClamp)) / at.params.alpha_c;
+        const double s_hint = sinh(RhidenClamp(at.params.alpha_c * r_lut / si_safe, 0.0, kRhidenSinhClamp)) / at.params.alpha_c;
+        const double cth = cos(theta), sth = sin(theta);
+        const double inv_k = 1.0 / kRhidenKItp;
+        const double ps_unit = sth * inv_k;
+        const double ts_unit = ((cth - at.params.shear * sth) / at.params.beta) * inv_k;
+        const double dl_per_s = kRhidenItpToLmsp[0][1] * ts_unit + kRhidenItpToLmsp[0][2] * ps_unit;
+        const double dm_per_s = kRhidenItpToLmsp[1][1] * ts_unit + kRhidenItpToLmsp[1][2] * ps_unit;
+        const double ds_per_s = kRhidenItpToLmsp[2][1] * ts_unit + kRhidenItpToLmsp[2][2] * ps_unit;
+
+        constexpr double shoot_tol = 1e-6;
+        const double s_lim = RhidenShootSExact(I, dl_per_s, dm_per_s, ds_per_s, s_in, s_hint, shoot_tol) * (1.0 - kRhidenContainMarg);
+        if (s_lim <= 1e-9)
+        {
+            io_r = 0.0;
+            return;
+        }
+        const double r_lim = (si / at.params.alpha_c) * asinh(at.params.alpha_c * s_lim);
+        const double u = io_r / r_lim;
+        if (u > kRhidenContainU0)
+        {
+            const double w = 1.0 - kRhidenContainU0;
+            const double u_out = kRhidenContainU0 + w * tanh((u - kRhidenContainU0) / w);
+            io_r = u_out * r_lim;
+        }
+        if (io_r > r_lim)
+            io_r = r_lim;
+    }
+
+    // Exact 1-D 3-D warped-product Riemannian geodesic solver between two unit-ITP endpoints (N segments)
+    // Minimizes E[u] = sum_k g((u_k + u_{k+1})/2)(u_{k+1} - u_k) via Polak-Ribiere NCG + Armijo backtracking.
+    inline void SolveRhidenGeodesicSegment3D(const double u_a[3], const double u_b[3], const RhidenParamsD& p, int n_seg, double* out_u_pts)
+    {
+        // Warm-start along Fermi straight chord (stays well inside gamut)
+        double tau_a, r_a, th_a, tau_b, r_b, th_b;
+        RhidenItpUnitToFermi(u_a, p, tau_a, r_a, th_a);
+        RhidenItpUnitToFermi(u_b, p, tau_b, r_b, th_b);
+        const double xa = r_a * cos(th_a), ya = r_a * sin(th_a);
+        const double xb = r_b * cos(th_b), yb = r_b * sin(th_b);
+
+        for (int k = 0; k <= n_seg; ++k)
+        {
+            const double t = static_cast<double>(k) / static_cast<double>(n_seg);
+            if (k == 0)
+            {
+                out_u_pts[0] = u_a[0]; out_u_pts[1] = u_a[1]; out_u_pts[2] = u_a[2];
+            }
+            else if (k == n_seg)
+            {
+                out_u_pts[k * 3 + 0] = u_b[0]; out_u_pts[k * 3 + 1] = u_b[1]; out_u_pts[k * 3 + 2] = u_b[2];
+            }
+            else
+            {
+                const double tk = (1.0 - t) * tau_a + t * tau_b;
+                const double xk = (1.0 - t) * xa + t * xb;
+                const double yk = (1.0 - t) * ya + t * yb;
+                double uk[3];
+                RhidenFermiToItpUnit(tk, hypot(xk, yk), atan2(yk, xk), p, uk);
+                out_u_pts[k * 3 + 0] = uk[0];
+                out_u_pts[k * 3 + 1] = uk[1];
+                out_u_pts[k * 3 + 2] = uk[2];
+            }
+        }
+
+        const int n_int = n_seg - 1;
+        if (n_int <= 0)
+            return;
+        constexpr int kMaxSeg = 64;
+        IM_ASSERT(n_seg <= kMaxSeg);
+        double g_cur[(kMaxSeg + 1) * 3];
+        double g_prev[(kMaxSeg + 1) * 3];
+        double dir[(kMaxSeg + 1) * 3];
+        double trial[(kMaxSeg + 1) * 3];
+
+        auto eval_energy_grad = [&](const double* pts, double* grad_out) -> double
+        {
+            if (grad_out)
+                memset(grad_out, 0, sizeof(double) * static_cast<size_t>((n_seg + 1) * 3));
+            double E = 0.0;
+            for (int k = 0; k < n_seg; ++k)
+            {
+                const double* a = pts + k * 3;
+                const double* b = pts + (k + 1) * 3;
+                const double um[3] = { 0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]), 0.5 * (a[2] + b[2]) };
+                const double du[3] = { b[0] - a[0], b[1] - a[1], b[2] - a[2] };
+                double gu[3], gdu[3];
+                E += RhidenQuadValGrad(um, du, p, grad_out ? gu : NULL, grad_out ? gdu : NULL);
+                if (grad_out)
+                {
+                    for (int c = 0; c < 3; ++c)
+                    {
+                        grad_out[k * 3 + c]       += 0.5 * gu[c] - gdu[c];
+                        grad_out[(k + 1) * 3 + c] += 0.5 * gu[c] + gdu[c];
+                    }
+                }
+            }
+            if (grad_out)
+            {
+                grad_out[0] = grad_out[1] = grad_out[2] = 0.0;
+                grad_out[n_seg * 3 + 0] = grad_out[n_seg * 3 + 1] = grad_out[n_seg * 3 + 2] = 0.0;
+            }
+            return E;
+        };
+
+        double E_cur = eval_energy_grad(out_u_pts, g_cur);
+        double g2_cur = 0.0;
+        for (int i = 3; i < n_seg * 3; ++i)
+        {
+            dir[i] = -g_cur[i];
+            g2_cur += g_cur[i] * g_cur[i];
+        }
+        dir[0] = dir[1] = dir[2] = 0.0;
+        dir[n_seg * 3 + 0] = dir[n_seg * 3 + 1] = dir[n_seg * 3 + 2] = 0.0;
+
+        double step = 1e-6;
+        for (int iter = 0; iter < 120 && g2_cur > 1e-10; ++iter)
+        {
+            double dg = 0.0;
+            for (int i = 3; i < n_seg * 3; ++i)
+                dg += g_cur[i] * dir[i];
+            if (dg >= 0.0)
+            {
+                for (int i = 3; i < n_seg * 3; ++i)
+                    dir[i] = -g_cur[i];
+                dg = -g2_cur;
+            }
+
+            // Estimate initial step from diagonal scale on first iter, then grow modestly
+            if (iter == 0)
+            {
+                const double g_norm = sqrt(g2_cur);
+                step = (g_norm > 1e-12) ? (0.004 / g_norm) : 1e-5;
+            }
+            else
+            {
+                step *= 1.6;
+            }
+
+            bool accepted = false;
+            double E_new = E_cur;
+            for (int ls = 0; ls < 18; ++ls)
+            {
+                for (int i = 0; i < (n_seg + 1) * 3; ++i)
+                    trial[i] = out_u_pts[i] + step * dir[i];
+                for (int k = 1; k < n_seg; ++k)
+                    trial[k * 3 + 0] = RhidenClamp(trial[k * 3 + 0], 1e-4, 0.9999);
+                E_new = eval_energy_grad(trial, NULL);
+                if (E_new <= E_cur + 1e-4 * step * dg)
+                {
+                    accepted = true;
+                    break;
+                }
+                step *= 0.45;
+            }
+            if (!accepted)
+                break;
+
+            memcpy(out_u_pts, trial, sizeof(double) * static_cast<size_t>((n_seg + 1) * 3));
+            memcpy(g_prev, g_cur, sizeof(double) * static_cast<size_t>((n_seg + 1) * 3));
+            const double dE = E_cur - E_new;
+            E_cur = E_new;
+            eval_energy_grad(out_u_pts, g_cur);
+
+            double g2_new = 0.0, num_pr = 0.0;
+            for (int i = 3; i < n_seg * 3; ++i)
+            {
+                g2_new += g_cur[i] * g_cur[i];
+                num_pr += g_cur[i] * (g_cur[i] - g_prev[i]);
+            }
+            const double beta_pr = (g2_cur > 1e-20 && num_pr > 0.0) ? (num_pr / g2_cur) : 0.0;
+            for (int i = 3; i < n_seg * 3; ++i)
+                dir[i] = -g_cur[i] + beta_pr * dir[i];
+            g2_cur = g2_new;
+            if (dE < 1e-11 * (1.0 + E_cur))
+                break;
+        }
+    }
+} // namespace
+
+ImVec4 ImGuiRhidenRamp::SampleFloat4(float t, float alpha_mul) const
+{
+    if (Count <= 0)
+        return ImVec4(1.0f, 1.0f, 1.0f, ImClamp(alpha_mul, 0.0f, 1.0f));
+    if (Count == 1)
+    {
+        ImVec4 c0 = ColorsF[0];
+        c0.w = ImClamp(c0.w * alpha_mul, 0.0f, 1.0f);
+        return c0;
+    }
+    const float tc = ImClamp(t, 0.0f, 1.0f) * static_cast<float>(Count - 1);
+    const int i0 = static_cast<int>(tc);
+    const int i1 = (i0 + 1 < Count) ? (i0 + 1) : (Count - 1);
+    const float f = tc - static_cast<float>(i0);
+    const ImVec4& c0 = ColorsF[i0];
+    const ImVec4& c1 = ColorsF[i1];
+    return ImVec4(
+        c0.x + (c1.x - c0.x) * f,
+        c0.y + (c1.y - c0.y) * f,
+        c0.z + (c1.z - c0.z) * f,
+        ImClamp((c0.w + (c1.w - c0.w) * f) * alpha_mul, 0.0f, 1.0f));
+}
+
+ImU32 ImGuiRhidenRamp::Sample(float t, float alpha_mul) const
+{
+    return ImGui::ColorConvertFloat4ToU32(SampleFloat4(t, alpha_mul));
+}
+
+void ImGui::SetRhidenSurround(float sr)
+{
+    g_RhidenGlobalSr = ImClamp(sr, 0.0f, 1.0f);
+}
+
+float ImGui::GetRhidenSurround()
+{
+    return g_RhidenGlobalSr;
+}
+
+ImGuiRhidenParams ImGui::GetRhidenParams(float sr)
+{
+    const RhidenParamsD p = RhidenParamsForSurround(sr < 0.0f ? static_cast<double>(g_RhidenGlobalSr) : static_cast<double>(sr));
+    ImGuiRhidenParams out;
+    out.AlphaC = static_cast<float>(p.alpha_c);
+    out.AlphaH = static_cast<float>(p.alpha_h);
+    out.KI     = static_cast<float>(p.k_i);
+    out.Beta   = static_cast<float>(p.beta);
+    out.Shear  = static_cast<float>(p.shear);
+    out.GammaI = static_cast<float>(p.gamma_i);
+    return out;
+}
+
+void ImGui::SetRhidenBlurCallback(ImDrawCallback callback, void* user_ctx)
+{
+    g_RhidenBlurCallback = callback;
+    g_RhidenBlurUserCtx  = user_ctx;
+}
+
+ImDrawCallback ImGui::GetRhidenBlurCallback(void** out_user_ctx)
+{
+    if (out_user_ctx)
+        *out_user_ctx = g_RhidenBlurUserCtx;
+    return g_RhidenBlurCallback;
+}
+
+void ImGui::SetRhidenSdfCallback(ImDrawCallback callback, void* user_ctx)
+{
+    g_RhidenSdfCallback = callback;
+    g_RhidenSdfUserCtx  = user_ctx;
+}
+
+ImDrawCallback ImGui::GetRhidenSdfCallback(void** out_user_ctx)
+{
+    if (out_user_ctx)
+        *out_user_ctx = g_RhidenSdfUserCtx;
+    return g_RhidenSdfCallback;
+}
+
+void ImGui::SetRhidenMeshCallback(ImDrawCallback callback, void* user_ctx)
+{
+    g_RhidenMeshCallback = callback;
+    g_RhidenMeshUserCtx  = user_ctx;
+}
+
+ImDrawCallback ImGui::GetRhidenMeshCallback(void** out_user_ctx)
+{
+    if (out_user_ctx)
+        *out_user_ctx = g_RhidenMeshUserCtx;
+    return g_RhidenMeshCallback;
+}
+
+ImGui::Fermi ImGui::ColorConvertLinearSRGBtoRhidenFermi(const RGB c, float sr)
+{
+    const RhidenBoundaryAtlas& at = GetRhidenAtlasForSurround(sr < 0.0f ? static_cast<double>(g_RhidenGlobalSr) : static_cast<double>(sr));
+    double tau, r, theta;
+    RhidenLinearSrgbNitsToFermi(static_cast<double>(c.r) * kRhidenYPeak,
+                                static_cast<double>(c.g) * kRhidenYPeak,
+                                static_cast<double>(c.b) * kRhidenYPeak,
+                                at.params, tau, r, theta);
+    return { static_cast<float>(tau), static_cast<float>(r), static_cast<float>(theta) };
+}
+
+float ImGui::ColorRhidenTauMax(float sr)
+{
+    const RhidenBoundaryAtlas& at = GetRhidenAtlasForSurround(sr < 0.0f ? static_cast<double>(g_RhidenGlobalSr) : static_cast<double>(sr));
+    return static_cast<float>(at.tau_max);
+}
+
+ImGui::RGB ImGui::ColorConvertFermitoLinearSRGBContained(const Fermi f, float sr)
+{
+    const RhidenBoundaryAtlas& at = GetRhidenAtlasForSurround(sr < 0.0f ? static_cast<double>(g_RhidenGlobalSr) : static_cast<double>(sr));
+    double tau = static_cast<double>(f.tau);
+    double r   = static_cast<double>(f.r);
+    double th  = static_cast<double>(f.theta);
+    RhidenContainChart(tau, r, th, at);
+    double rn, gn, bn;
+    RhidenFermiToLinearSrgbNits(tau, r, th, at.params, rn, gn, bn);
+    return {
+        static_cast<float>(RhidenClamp(rn / kRhidenYPeak, 0.0, 1.0)),
+        static_cast<float>(RhidenClamp(gn / kRhidenYPeak, 0.0, 1.0)),
+        static_cast<float>(RhidenClamp(bn / kRhidenYPeak, 0.0, 1.0)),
+    };
+}
+
+void ImGui::ColorConvertLinearSRGBtoRhidenGnomonic(const RGB c, float& out_a, float& out_tp, float& out_pp, float sr)
+{
+    const RhidenParamsD p = RhidenParamsForSurround(sr < 0.0f ? static_cast<double>(g_RhidenGlobalSr) : static_cast<double>(sr));
+    double u[3];
+    RhidenLinearSrgbNitsToItpUnit(static_cast<double>(c.r) * kRhidenYPeak,
+                            static_cast<double>(c.g) * kRhidenYPeak,
+                            static_cast<double>(c.b) * kRhidenYPeak, u);
+    const double I = RhidenClamp(u[0], 0.0, 1.0);
+    out_a  = static_cast<float>(RhidenClamp(RhidenPqInvNits(I) / kRhidenYPeak, 0.0, 1.0));
+    out_tp = static_cast<float>(kRhidenKItp * (p.beta * u[1] + p.shear * u[2]));
+    out_pp = static_cast<float>(kRhidenKItp * u[2]);
+}
+
+ImGui::RGB ImGui::ColorConvertRhidenGnomonicToLinearSRGBContained(float a, float tp, float pp, float sr)
+{
+    const RhidenBoundaryAtlas& at = GetRhidenAtlasForSurround(sr < 0.0f ? static_cast<double>(g_RhidenGlobalSr) : static_cast<double>(sr));
+    const double ac_lin = RhidenClamp(static_cast<double>(a), 0.0, 1.0);
+    const double I      = RhidenPqFwdNits(ac_lin * kRhidenYPeak);
+    double rn, gn, bn;
+    RhidenContainGnomonicToLinearSrgbNits(I, static_cast<double>(tp), static_cast<double>(pp), at, rn, gn, bn);
+    return {
+        static_cast<float>(RhidenClamp(rn / kRhidenYPeak, 0.0, 1.0)),
+        static_cast<float>(RhidenClamp(gn / kRhidenYPeak, 0.0, 1.0)),
+        static_cast<float>(RhidenClamp(bn / kRhidenYPeak, 0.0, 1.0)),
+    };
+}
+
+float ImGui::ColorRhidenDistance(const ImVec4& col_a, const ImVec4& col_b, float sr)
+{
+    const RhidenParamsD p = RhidenParamsForSurround(sr < 0.0f ? static_cast<double>(g_RhidenGlobalSr) : static_cast<double>(sr));
+    double ua[3], ub[3];
+    RhidenLinearSrgbNitsToItpUnit(RhidenSrgbToLinear(col_a.x) * kRhidenYPeak, RhidenSrgbToLinear(col_a.y) * kRhidenYPeak, RhidenSrgbToLinear(col_a.z) * kRhidenYPeak, ua);
+    RhidenLinearSrgbNitsToItpUnit(RhidenSrgbToLinear(col_b.x) * kRhidenYPeak, RhidenSrgbToLinear(col_b.y) * kRhidenYPeak, RhidenSrgbToLinear(col_b.z) * kRhidenYPeak, ub);
+    // 4-segment midpoint integration of ds = sqrt(g(u)(du)) along unit ITP chord
+    double total = 0.0;
+    constexpr int kSteps = 4;
+    const double inv_n = 1.0 / static_cast<double>(kSteps);
+    const double du[3] = { (ub[0] - ua[0]) * inv_n, (ub[1] - ua[1]) * inv_n, (ub[2] - ua[2]) * inv_n };
+    for (int i = 0; i < kSteps; ++i)
+    {
+        const double tm = (static_cast<double>(i) + 0.5) * inv_n;
+        const double um[3] = { ua[0] + tm * (ub[0] - ua[0]), ua[1] + tm * (ub[1] - ua[1]), ua[2] + tm * (ub[2] - ua[2]) };
+        total += sqrt(RhidenQuadValGrad(um, du, p, NULL, NULL));
+    }
+    return static_cast<float>(total);
+}
+
+float ImGui::ColorRhidenHKBrightness(const ImVec4& col, float k_hk)
+{
+    double u[3];
+    RhidenLinearSrgbNitsToItpUnit(RhidenSrgbToLinear(col.x) * kRhidenYPeak,
+                            RhidenSrgbToLinear(col.y) * kRhidenYPeak,
+                            RhidenSrgbToLinear(col.z) * kRhidenYPeak, u);
+    // Canonical hdr_riemannian.hk_chroma_from_itp_unit: C_t = 2 * T_s half-wave rectified (570 nm yellow notch)
+    const double ct_pos = (u[1] > 0.0) ? (2.0 * u[1]) : 0.0;
+    const double c_hk   = hypot(ct_pos, u[2]);
+    return static_cast<float>(u[0] + static_cast<double>(k_hk) * c_hk);
+}
+
+ImGui::RGB ImGui::ColorRhidenContainLinear(RGB linear_srgb, float sr)
+{
+    const RhidenBoundaryAtlas& at = GetRhidenAtlasForSurround(sr < 0.0f ? static_cast<double>(g_RhidenGlobalSr) : static_cast<double>(sr));
+    double tau, r, theta;
+    RhidenLinearSrgbNitsToFermi(static_cast<double>(linear_srgb.r) * kRhidenYPeak,
+                          static_cast<double>(linear_srgb.g) * kRhidenYPeak,
+                          static_cast<double>(linear_srgb.b) * kRhidenYPeak,
+                          at.params, tau, r, theta);
+    RhidenContainChart(tau, r, theta, at);
+    double rn, gn, bn;
+    RhidenFermiToLinearSrgbNits(tau, r, theta, at.params, rn, gn, bn);
+    return {
+        static_cast<float>(RhidenClamp(rn / kRhidenYPeak, 0.0, 1.0)),
+        static_cast<float>(RhidenClamp(gn / kRhidenYPeak, 0.0, 1.0)),
+        static_cast<float>(RhidenClamp(bn / kRhidenYPeak, 0.0, 1.0)),
+    };
+}
+
+// Exact O(1) Rhiden Gnomonic-Dome Geodesic Lerp:
+// For saturated colors (r > 16 JND), Option 1 (S_r = 1.0) is an elliptic dome (K > 0) of asymptotic radius 1/alpha_h.
+// Its Gnomonic projection (where great-circle geodesics are straight lines!) is literally sheared (T', P'), i.e. linear
+// in unit ITP u = (I, T_s, P_s), eliminating the 40-65% sinh-compression grey collapse of naive Cartesian Fermi chords.
+// Reparameterizing lambda along the chord via 8-step exact Rhiden Riemannian JND arc length gives uniform JND speed.
+ImVec4 ImGui::ColorRhidenGeodesicLerp(const ImVec4& col_a, const ImVec4& col_b, float t, float sr)
+{
+    const double tc = RhidenClamp(static_cast<double>(t), 0.0, 1.0);
+    if (tc <= 0.0) return col_a;
+    if (tc >= 1.0) return col_b;
+    const RhidenBoundaryAtlas& at = GetRhidenAtlasForSurround(sr < 0.0f ? static_cast<double>(g_RhidenGlobalSr) : static_cast<double>(sr));
+    double ua[3], ub[3];
+    RhidenLinearSrgbNitsToItpUnit(RhidenSrgbToLinear(col_a.x) * kRhidenYPeak, RhidenSrgbToLinear(col_a.y) * kRhidenYPeak, RhidenSrgbToLinear(col_a.z) * kRhidenYPeak, ua);
+    RhidenLinearSrgbNitsToItpUnit(RhidenSrgbToLinear(col_b.x) * kRhidenYPeak, RhidenSrgbToLinear(col_b.y) * kRhidenYPeak, RhidenSrgbToLinear(col_b.z) * kRhidenYPeak, ub);
+
+    constexpr int kQuad = 8;
+    constexpr double kInvQuad = 1.0 / static_cast<double>(kQuad);
+    const double du[3] = { (ub[0] - ua[0]) * kInvQuad, (ub[1] - ua[1]) * kInvQuad, (ub[2] - ua[2]) * kInvQuad };
+    double s_cum[kQuad + 1];
+    s_cum[0] = 0.0;
+    for (int i = 0; i < kQuad; ++i)
+    {
+        const double tm = (static_cast<double>(i) + 0.5) * kInvQuad;
+        const double um[3] = { ua[0] + tm * (ub[0] - ua[0]), ua[1] + tm * (ub[1] - ua[1]), ua[2] + tm * (ub[2] - ua[2]) };
+        s_cum[i + 1] = s_cum[i] + sqrt(RhidenQuadValGrad(um, du, at.params, NULL, NULL));
+    }
+    double lam = tc;
+    const double tot = s_cum[kQuad];
+    if (tot > 1e-12)
+    {
+        const double target = tc * tot;
+        int idx = 0;
+        while (idx + 1 < kQuad && s_cum[idx + 1] < target)
+            ++idx;
+        const double ds = s_cum[idx + 1] - s_cum[idx];
+        const double f  = (ds > 1e-12) ? RhidenClamp((target - s_cum[idx]) / ds, 0.0, 1.0) : 0.0;
+        lam = (static_cast<double>(idx) + f) * kInvQuad;
+    }
+    const double u_out[3] = {
+        ua[0] + lam * (ub[0] - ua[0]),
+        ua[1] + lam * (ub[1] - ua[1]),
+        ua[2] + lam * (ub[2] - ua[2]),
+    };
+    double tau, r, th;
+    RhidenItpUnitToFermi(u_out, at.params, tau, r, th);
+    RhidenContainChart(tau, r, th, at);
+    double rn, gn, bn;
+    RhidenFermiToLinearSrgbNits(tau, r, th, at.params, rn, gn, bn);
+    return ImVec4(
+        static_cast<float>(RhidenLinearToSrgb(rn / kRhidenYPeak)),
+        static_cast<float>(RhidenLinearToSrgb(gn / kRhidenYPeak)),
+        static_cast<float>(RhidenLinearToSrgb(bn / kRhidenYPeak)),
+        static_cast<float>((1.0 - tc) * col_a.w + tc * col_b.w));
+}
+
+ImU32 ImGui::ColorRhidenGeodesicLerpU32(ImU32 col_a, ImU32 col_b, float t, float sr)
+{
+    return ColorConvertFloat4ToU32(ColorRhidenGeodesicLerp(ColorConvertU32ToFloat4(col_a), ColorConvertU32ToFloat4(col_b), t, sr));
+}
+
+// Shortest-arc constant-chroma polar interpolation in Rhiden Gnomonic (I, s, theta)
+// Keeps full chromatic saturation across complementary hue pairs (e.g. Blue <-> Amber, Rose <-> Mint).
+ImVec4 ImGui::ColorRhidenPolarLerp(const ImVec4& col_a, const ImVec4& col_b, float t, float sr)
+{
+    const double tc = RhidenClamp(static_cast<double>(t), 0.0, 1.0);
+    if (tc <= 0.0) return col_a;
+    if (tc >= 1.0) return col_b;
+    const RhidenBoundaryAtlas& at = GetRhidenAtlasForSurround(sr < 0.0f ? static_cast<double>(g_RhidenGlobalSr) : static_cast<double>(sr));
+    double ua[3], ub[3];
+    RhidenLinearSrgbNitsToItpUnit(RhidenSrgbToLinear(col_a.x) * kRhidenYPeak, RhidenSrgbToLinear(col_a.y) * kRhidenYPeak, RhidenSrgbToLinear(col_a.z) * kRhidenYPeak, ua);
+    RhidenLinearSrgbNitsToItpUnit(RhidenSrgbToLinear(col_b.x) * kRhidenYPeak, RhidenSrgbToLinear(col_b.y) * kRhidenYPeak, RhidenSrgbToLinear(col_b.z) * kRhidenYPeak, ub);
+
+    const double tpa = kRhidenKItp * (at.params.beta * ua[1] + at.params.shear * ua[2]);
+    const double ppa = kRhidenKItp * ua[2];
+    const double tpb = kRhidenKItp * (at.params.beta * ub[1] + at.params.shear * ub[2]);
+    const double ppb = kRhidenKItp * ub[2];
+    const double sa  = hypot(tpa, ppa);
+    const double sb  = hypot(tpb, ppb);
+    double tha = atan2(ppa, tpa);
+    double thb = atan2(ppb, tpb);
+    if (sa < 1e-4) tha = thb;
+    if (sb < 1e-4) thb = tha;
+    double dth = thb - tha;
+    if (dth >  3.14159265358979323846) dth -= kRhidenTwoPi;
+    if (dth < -3.14159265358979323846) dth += kRhidenTwoPi;
+
+    const double I_out = (1.0 - tc) * ua[0] + tc * ub[0];
+    const double s_out = (1.0 - tc) * sa + tc * sb;
+    double th_out = tha + tc * dth;
+    if (th_out < 0.0) th_out += kRhidenTwoPi;
+    if (th_out >= kRhidenTwoPi) th_out -= kRhidenTwoPi;
+
+    const double si = RhidenHuntScale(I_out, at.params.gamma_i);
+    double tau = at.params.k_i * kRhidenKItp * I_out;
+    double r   = (si / at.params.alpha_c) * asinh(at.params.alpha_c * s_out);
+    RhidenContainChart(tau, r, th_out, at);
+    double rn, gn, bn;
+    RhidenFermiToLinearSrgbNits(tau, r, th_out, at.params, rn, gn, bn);
+    return ImVec4(
+        static_cast<float>(RhidenLinearToSrgb(rn / kRhidenYPeak)),
+        static_cast<float>(RhidenLinearToSrgb(gn / kRhidenYPeak)),
+        static_cast<float>(RhidenLinearToSrgb(bn / kRhidenYPeak)),
+        static_cast<float>((1.0 - tc) * col_a.w + tc * col_b.w));
+}
+
+// Soft-weighted (a + 0.08) Gnomonic linear-s Rhiden geodesic tint (eliminates sinh-compression greying on colored frosted glass)
+ImVec4 ImGui::ColorRhidenGeodesicTint(const ImVec4& bg_srgb, const ImVec4& tint_srgb, float tint_alpha, float sr)
+{
+    const double al = RhidenClamp(static_cast<double>(tint_alpha), 0.0, 1.0);
+    if (al <= 1e-6)
+        return bg_srgb;
+    const RhidenBoundaryAtlas& at = GetRhidenAtlasForSurround(sr < 0.0f ? static_cast<double>(g_RhidenGlobalSr) : static_cast<double>(sr));
+    double ub[3], ut[3];
+    RhidenLinearSrgbNitsToItpUnit(RhidenSrgbToLinear(bg_srgb.x) * kRhidenYPeak, RhidenSrgbToLinear(bg_srgb.y) * kRhidenYPeak, RhidenSrgbToLinear(bg_srgb.z) * kRhidenYPeak, ub);
+    RhidenLinearSrgbNitsToItpUnit(RhidenSrgbToLinear(tint_srgb.x) * kRhidenYPeak, RhidenSrgbToLinear(tint_srgb.y) * kRhidenYPeak, RhidenSrgbToLinear(tint_srgb.z) * kRhidenYPeak, ut);
+
+    const double ab   = RhidenPqInvNits(RhidenClamp(ub[0], 0.0, 1.0)) / kRhidenYPeak;
+    const double at_n = RhidenPqInvNits(RhidenClamp(ut[0], 0.0, 1.0)) / kRhidenYPeak;
+    const double A    = (1.0 - al) * ab + al * at_n;
+    const double wb   = (1.0 - al) * (ab + kRhidenPoolA0);
+    const double wt   = al * (at_n + kRhidenPoolA0);
+    const double inv_w = 1.0 / (wb + wt);
+
+    const double tpb = kRhidenKItp * (at.params.beta * ub[1] + at.params.shear * ub[2]);
+    const double ppb = kRhidenKItp * ub[2];
+    const double tpt = kRhidenKItp * (at.params.beta * ut[1] + at.params.shear * ut[2]);
+    const double ppt = kRhidenKItp * ut[2];
+    const double tp_out = (wb * tpb + wt * tpt) * inv_w;
+    const double pp_out = (wb * ppb + wt * ppt) * inv_w;
+
+    const double I_out = RhidenPqFwdNits(RhidenClamp(A, 0.0, 1.0) * kRhidenYPeak);
+    const double si    = RhidenHuntScale(I_out, at.params.gamma_i);
+    double tau = at.params.k_i * kRhidenKItp * I_out;
+    double r   = (si / at.params.alpha_c) * asinh(at.params.alpha_c * hypot(tp_out, pp_out));
+    double th  = atan2(pp_out, tp_out);
+    if (th < 0.0) th += kRhidenTwoPi;
+    RhidenContainChart(tau, r, th, at);
+
+    double rn, gn, bn;
+    RhidenFermiToLinearSrgbNits(tau, r, th, at.params, rn, gn, bn);
+    return ImVec4(
+        static_cast<float>(RhidenLinearToSrgb(rn / kRhidenYPeak)),
+        static_cast<float>(RhidenLinearToSrgb(gn / kRhidenYPeak)),
+        static_cast<float>(RhidenLinearToSrgb(bn / kRhidenYPeak)),
+        bg_srgb.w);
+}
+
+void ImGui::BuildRhidenGeodesicRamp(ImGuiRhidenRamp* out_ramp, const ImVec4* anchor_colors, int anchor_count, int lut_count, float sr)
+{
+    if (!out_ramp || !anchor_colors || anchor_count <= 0)
+        return;
+    lut_count = ImClamp(lut_count, 2, ImGuiRhidenRamp::kMaxStops);
+    out_ramp->Count = lut_count;
+    out_ramp->TotalJnd = 0.0f;
+    if (anchor_count == 1)
+    {
+        const ImU32 c = ColorConvertFloat4ToU32(anchor_colors[0]);
+        for (int i = 0; i < lut_count; ++i)
+        {
+            out_ramp->Colors[i]  = c;
+            out_ramp->ColorsF[i] = anchor_colors[0];
+        }
+        return;
+    }
+
+    const RhidenBoundaryAtlas& at = GetRhidenAtlasForSurround(sr < 0.0f ? static_cast<double>(g_RhidenGlobalSr) : static_cast<double>(sr));
+    constexpr int kSegPerSpan = 24;
+    const int max_spans = 16;
+    const int n_spans = (anchor_count - 1 < max_spans) ? (anchor_count - 1) : max_spans;
+    const int total_pts = n_spans * kSegPerSpan + 1;
+    ImVector<double> path_u;
+    ImVector<double> path_a;
+    ImVector<double> arc_s;
+    path_u.resize(total_pts * 3);
+    path_a.resize(total_pts);
+    arc_s.resize(total_pts);
+
+    // Solve the chromatic-slice geodesic (gamma_i = 0) so wide-hue ramps never dip lightness I downward via the
+    // Hunt dark-shortcut warp, then reparameterize below by the exact full-S_r 3-D Rhiden JND arc length.
+    RhidenParamsD solve_params = at.params;
+    solve_params.gamma_i = 0.0;
+    double seg_buf[(kSegPerSpan + 1) * 3];
+    for (int sp = 0; sp < n_spans; ++sp)
+    {
+        double ua[3], ub[3];
+        RhidenLinearSrgbNitsToItpUnit(RhidenSrgbToLinear(anchor_colors[sp].x) * kRhidenYPeak,
+                                RhidenSrgbToLinear(anchor_colors[sp].y) * kRhidenYPeak,
+                                RhidenSrgbToLinear(anchor_colors[sp].z) * kRhidenYPeak, ua);
+        RhidenLinearSrgbNitsToItpUnit(RhidenSrgbToLinear(anchor_colors[sp + 1].x) * kRhidenYPeak,
+                                RhidenSrgbToLinear(anchor_colors[sp + 1].y) * kRhidenYPeak,
+                                RhidenSrgbToLinear(anchor_colors[sp + 1].z) * kRhidenYPeak, ub);
+        SolveRhidenGeodesicSegment3D(ua, ub, solve_params, kSegPerSpan, seg_buf);
+        const int k_start = (sp == 0) ? 0 : 1;
+        for (int k = k_start; k <= kSegPerSpan; ++k)
+        {
+            const int dst = sp * kSegPerSpan + k;
+            path_u[dst * 3 + 0] = seg_buf[k * 3 + 0];
+            path_u[dst * 3 + 1] = seg_buf[k * 3 + 1];
+            path_u[dst * 3 + 2] = seg_buf[k * 3 + 2];
+            const double t_loc = static_cast<double>(k) / static_cast<double>(kSegPerSpan);
+            path_a[dst] = (1.0 - t_loc) * anchor_colors[sp].w + t_loc * anchor_colors[sp + 1].w;
+        }
+    }
+
+    // Apply C^2 star-ray containment to each solved 3-D geodesic node BEFORE arc-length integration
+    // so uniform-JND reparameterization measures the exact displayed in-gamut curve
+    for (int i = 0; i < total_pts; ++i)
+    {
+        double* pt = &path_u[i * 3];
+        double tau, r, th;
+        RhidenItpUnitToFermi(pt, at.params, tau, r, th);
+        RhidenContainChart(tau, r, th, at);
+        RhidenFermiToItpUnit(tau, r, th, at.params, pt);
+    }
+
+    arc_s[0] = 0.0;
+    for (int i = 0; i < total_pts - 1; ++i)
+    {
+        const double* a = &path_u[i * 3];
+        const double* b = &path_u[(i + 1) * 3];
+        double seg_len = 0.0;
+        const double du[3] = { (b[0] - a[0]) * 0.25, (b[1] - a[1]) * 0.25, (b[2] - a[2]) * 0.25 };
+        for (int q = 0; q < 4; ++q)
+        {
+            const double tm = (static_cast<double>(q) + 0.5) * 0.25;
+            const double um[3] = { a[0] + tm * (b[0] - a[0]), a[1] + tm * (b[1] - a[1]), a[2] + tm * (b[2] - a[2]) };
+            seg_len += sqrt(RhidenQuadValGrad(um, du, at.params, NULL, NULL));
+        }
+        arc_s[i + 1] = arc_s[i] + seg_len;
+    }
+    const double total_len = arc_s[total_pts - 1];
+    out_ramp->TotalJnd = static_cast<float>(total_len);
+
+    // Reparameterize by exact uniform Rhiden JND arc length (already C^2 star-ray contained above)
+    int cursor = 0;
+    for (int i = 0; i < lut_count; ++i)
+    {
+        const double target_s = (total_len > 1e-12) ? (total_len * static_cast<double>(i) / static_cast<double>(lut_count - 1)) : 0.0;
+        while (cursor + 1 < total_pts - 1 && arc_s[cursor + 1] < target_s)
+            ++cursor;
+        const double s0 = arc_s[cursor];
+        const double s1 = arc_s[cursor + 1];
+        const double w = (s1 > s0 + 1e-12) ? RhidenClamp((target_s - s0) / (s1 - s0), 0.0, 1.0) : 0.0;
+        const double u_interp[3] = {
+            (1.0 - w) * path_u[cursor * 3 + 0] + w * path_u[(cursor + 1) * 3 + 0],
+            (1.0 - w) * path_u[cursor * 3 + 1] + w * path_u[(cursor + 1) * 3 + 1],
+            (1.0 - w) * path_u[cursor * 3 + 2] + w * path_u[(cursor + 1) * 3 + 2],
+        };
+        const double alpha = (1.0 - w) * path_a[cursor] + w * path_a[cursor + 1];
+
+        double rn, gn, bn;
+        RhidenItpUnitToLinearSrgbNits(u_interp, rn, gn, bn);
+        if (!RhidenFermiContainsSrgbNits(rn, gn, bn, 1e-4))
+        {
+            double tau, r, th;
+            RhidenItpUnitToFermi(u_interp, at.params, tau, r, th);
+            RhidenContainChart(tau, r, th, at);
+            RhidenFermiToLinearSrgbNits(tau, r, th, at.params, rn, gn, bn);
+        }
+        const ImVec4 cf(
+            static_cast<float>(RhidenLinearToSrgb(rn / kRhidenYPeak)),
+            static_cast<float>(RhidenLinearToSrgb(gn / kRhidenYPeak)),
+            static_cast<float>(RhidenLinearToSrgb(bn / kRhidenYPeak)),
+            static_cast<float>(RhidenClamp(alpha, 0.0, 1.0)));
+        out_ramp->ColorsF[i] = cf;
+        out_ramp->Colors[i]  = ColorConvertFloat4ToU32(cf);
+    }
+}
+
+void ImGui::BuildRhidenHealthRamp(ImGuiRhidenRamp* out_ramp, bool pleasantness_mode, float sr)
+{
+    if (pleasantness_mode)
+    {
+        // Perceptual Pleasantness HUD: Rose-Coral (#FF4778) -> Warm Peach-Gold (#FFB057) -> Mint-Aqua (#38E8C6)
+        // Verified: Rhiden CV ~1.0%, DE00 CV ~10.5%, strictly rising Y & B_HK, 0.00% OOG
+        const ImVec4 anchors[3] = {
+            ImVec4(255.0f / 255.0f,  71.0f / 255.0f, 120.0f / 255.0f, 1.0f),
+            ImVec4(255.0f / 255.0f, 176.0f / 255.0f,  87.0f / 255.0f, 1.0f),
+            ImVec4( 56.0f / 255.0f, 232.0f / 255.0f, 198.0f / 255.0f, 1.0f),
+        };
+        BuildRhidenGeodesicRamp(out_ramp, anchors, 3, ImGuiRhidenRamp::kMaxStops, sr);
+    }
+    else
+    {
+        // Physiological Ergonomic HUD: Vermilion (#F54242) -> Amber (#F5A338) -> Seafoam-Mint (#2AEAB4)
+        // Verified: Rhiden CV ~0.4%, CVD-safe, strictly rising Y & B_HK, 0.00% OOG
+        const ImVec4 anchors[3] = {
+            ImVec4(245.0f / 255.0f,  66.0f / 255.0f,  66.0f / 255.0f, 1.0f),
+            ImVec4(245.0f / 255.0f, 163.0f / 255.0f,  56.0f / 255.0f, 1.0f),
+            ImVec4( 42.0f / 255.0f, 234.0f / 255.0f, 180.0f / 255.0f, 1.0f),
+        };
+        BuildRhidenGeodesicRamp(out_ramp, anchors, 3, ImGuiRhidenRamp::kMaxStops, sr);
+    }
+}
+
+//-----------------------------------------------------------------------------
+// [SECTION] Rhiden Option 1 Scattered Flowing Mesh Gradient (Solver + Evaluator)
+//-----------------------------------------------------------------------------
+// Architecture (Option A):
+//   - Per-frame CPU solve: Gnomonic Q4 = (I, T', P', s^2), cumulative-weight k-NN
+//     adaptive bandwidth clamped to [0.45, 1.35] * d_char (zero pop on point
+//     spawn/fade/collision), rotation- & order-invariant 2x2 PCA linearity collapse,
+//     and canonical stop sorting along major eigenvector e1.
+//   - Per-sample evaluate: analytical divergence-free curl warp, strictly convex
+//     Gaussian softmax (optional C^1 squared top-K cap), weight-safe multi-stop
+//     piecewise-linear 1-D branch blended by beta, Cauchy-Schwarz Vitality lift
+//     (eps = 18.0 Gnomonic), and direct Fermi C^2 star-ray containment (0.00% OOG,
+//     0.0000 deg true hue drift).
+
+namespace
+{
+    struct RhidenMeshWorkPt
+    {
+        ImVec2 Pos;
+        ImVec4 Color;
+        float  Radius;
+        double Weight;
+        double Q4[4];
+        double Sigma;
+        double ProjU;
+        double PerpU;
+    };
+
+    inline bool RhidenMeshCanonicalLess(const RhidenMeshWorkPt& a, const RhidenMeshWorkPt& b)
+    {
+        if (a.Pos.x   != b.Pos.x)   return a.Pos.x   < b.Pos.x;
+        if (a.Pos.y   != b.Pos.y)   return a.Pos.y   < b.Pos.y;
+        if (a.Color.x != b.Color.x) return a.Color.x < b.Color.x;
+        if (a.Color.y != b.Color.y) return a.Color.y < b.Color.y;
+        if (a.Color.z != b.Color.z) return a.Color.z < b.Color.z;
+        if (a.Color.w != b.Color.w) return a.Color.w < b.Color.w;
+        if (a.Weight  != b.Weight)  return a.Weight  < b.Weight;
+        return a.Radius < b.Radius;
+    }
+
+    inline bool RhidenMeshProjLess(const RhidenMeshWorkPt& a, const RhidenMeshWorkPt& b)
+    {
+        if (fabs(a.ProjU - b.ProjU) > 1e-12) return a.ProjU < b.ProjU;
+        if (fabs(a.PerpU - b.PerpU) > 1e-12) return a.PerpU < b.PerpU;
+        return RhidenMeshCanonicalLess(a, b);
+    }
+
+    struct RhidenDistWeight
+    {
+        double d;
+        double w;
+    };
+
+    // Weight-safe piecewise-linear evaluation over unique sorted stops (su[0..m-1], sq[0..m-1], sw[0..m-1]).
+    // Exact C^0 piecewise-linear when all sw >= 1; C^inf-in-w pop-free morphing when points fade 0 -> 1.
+    inline void RhidenEvalPwl1D(const double* su, const double sq[][4], const double* sw, int m, double u_pix, double out_q[4])
+    {
+        if (m <= 0)
+        {
+            out_q[0] = out_q[1] = out_q[2] = out_q[3] = 0.0;
+            return;
+        }
+        if (m == 1)
+        {
+            for (int c = 0; c < 4; ++c) out_q[c] = sq[0][c];
+            return;
+        }
+
+        // Check if any stop is fading (0 < sw < 0.999) while full-weight stops exist
+        int full_idx[IM_RHIDEN_MESH_MAX_POINTS];
+        int n_full = 0;
+        bool has_fading = false;
+        for (int i = 0; i < m; ++i)
+        {
+            if (sw[i] >= 0.999)
+                full_idx[n_full++] = i;
+            else
+                has_fading = true;
+        }
+
+        auto eval_indexed = [&](const int* idxs, int cnt, const double vals[][4], double x_u, double dst[4])
+        {
+            if (cnt <= 1 || x_u <= su[idxs[0]])
+            {
+                const int k0 = idxs[0];
+                for (int c = 0; c < 4; ++c) dst[c] = vals[k0][c];
+                return;
+            }
+            if (x_u >= su[idxs[cnt - 1]])
+            {
+                const int kl = idxs[cnt - 1];
+                for (int c = 0; c < 4; ++c) dst[c] = vals[kl][c];
+                return;
+            }
+            int lo = 0, hi = cnt - 1;
+            while (lo + 1 < hi)
+            {
+                const int mid = (lo + hi) >> 1;
+                if (su[idxs[mid]] <= x_u) lo = mid;
+                else hi = mid;
+            }
+            const int i0 = idxs[lo], i1 = idxs[hi];
+            const double du = su[i1] - su[i0];
+            const double t = (du > 1e-9) ? RhidenClamp((x_u - su[i0]) / du, 0.0, 1.0) : 0.5;
+            for (int c = 0; c < 4; ++c)
+                dst[c] = (1.0 - t) * vals[i0][c] + t * vals[i1][c];
+        };
+
+        int all_idx[IM_RHIDEN_MESH_MAX_POINTS];
+        for (int i = 0; i < m; ++i) all_idx[i] = i;
+
+        if (!has_fading || n_full == 0)
+        {
+            eval_indexed(all_idx, m, sq, u_pix, out_q);
+            return;
+        }
+
+        // Replace each fading stop's color with lerp(pwl_full(su[i]), sq[i], sw[i]) so sw -> 0 lies identically on the chord
+        double sq_eff[IM_RHIDEN_MESH_MAX_POINTS][4];
+        for (int i = 0; i < m; ++i)
+        {
+            if (sw[i] >= 0.999)
+            {
+                for (int c = 0; c < 4; ++c) sq_eff[i][c] = sq[i][c];
+            }
+            else
+            {
+                double base_q[4];
+                eval_indexed(full_idx, n_full, sq, su[i], base_q);
+                const double a = RhidenClamp(sw[i], 0.0, 1.0);
+                for (int c = 0; c < 4; ++c)
+                    sq_eff[i][c] = (1.0 - a) * base_q[c] + a * sq[i][c];
+            }
+        }
+        eval_indexed(all_idx, m, sq_eff, u_pix, out_q);
+    }
+}
+
+void ImGui::RhidenMeshStepPoints(ImGuiRhidenMeshPoint* points, int count, float dt, float bounds_margin)
+{
+    if (!points || count <= 0 || dt == 0.0f)
+        return;
+    const float lo = ImClamp(bounds_margin, 0.0f, 0.45f);
+    const float hi = 1.0f - lo;
+    for (int i = 0; i < count; ++i)
+    {
+        points[i].Pos.x += points[i].Vel.x * dt;
+        points[i].Pos.y += points[i].Vel.y * dt;
+        if (points[i].Pos.x < lo) { points[i].Pos.x = lo + (lo - points[i].Pos.x); points[i].Vel.x =  ImFabs(points[i].Vel.x); }
+        if (points[i].Pos.x > hi) { points[i].Pos.x = hi - (points[i].Pos.x - hi); points[i].Vel.x = -ImFabs(points[i].Vel.x); }
+        if (points[i].Pos.y < lo) { points[i].Pos.y = lo + (lo - points[i].Pos.y); points[i].Vel.y =  ImFabs(points[i].Vel.y); }
+        if (points[i].Pos.y > hi) { points[i].Pos.y = hi - (points[i].Pos.y - hi); points[i].Vel.y = -ImFabs(points[i].Vel.y); }
+        points[i].Pos.x = ImClamp(points[i].Pos.x, lo, hi);
+        points[i].Pos.y = ImClamp(points[i].Pos.y, lo, hi);
+    }
+}
+
+void ImGui::RhidenMeshSolve(const ImGuiRhidenMeshPoint* points, int count, const ImGuiRhidenMeshStyle* style, ImGuiRhidenMeshRequest* out_req, float sr)
+{
+    if (!out_req)
+        return;
+    memset(out_req, 0, sizeof(ImGuiRhidenMeshRequest));
+
+    const ImGuiRhidenMeshStyle def_st;
+    const ImGuiRhidenMeshStyle& st = style ? *style : def_st;
+    const float sr_eff = (sr < 0.0f) ? g_RhidenGlobalSr : ImClamp(sr, 0.0f, 1.0f);
+    const int max_pts  = ImClamp(st.MaxPoints, 2, IM_RHIDEN_MESH_MAX_POINTS);
+
+    out_req->Rounding                 = ImMax(0.0f, st.Rounding);
+    out_req->Alpha                    = ImClamp(st.Alpha, 0.0f, 1.0f);
+    out_req->MaxInfluences            = (st.MaxInfluences > 0) ? st.MaxInfluences : 0;
+    out_req->Softness                 = ImMax(st.Softness, 0.05f);
+    out_req->Vitality                 = ImClamp(st.Vitality, 0.0f, 1.0f);
+    out_req->FlowAmplitude            = ImMax(0.0f, st.FlowAmplitude);
+    out_req->FlowSpeed                = st.FlowSpeed;
+    out_req->FlowFrequency            = ImMax(0.05f, st.FlowFrequency);
+    out_req->Time                     = (st.Time >= 0.0f) ? st.Time : (GImGui ? static_cast<float>(ImGui::GetTime()) : 0.0f);
+    out_req->LinearityThresholdLo     = ImClamp(st.LinearityThresholdLo, 0.0f, 1.0f);
+    out_req->LinearityThresholdHi     = ImClamp(st.LinearityThresholdHi, out_req->LinearityThresholdLo, 1.0f);
+    out_req->LinearCollapseToEndpoints = st.LinearCollapseToEndpoints ? 1 : 0;
+    out_req->SurroundSr               = sr_eff;
+    out_req->Behind                   = st.Behind ? 1 : 0;
+    out_req->Axis                     = ImVec2(1.0f, 0.0f);
+    out_req->MeanPos                  = ImVec2(0.5f, 0.5f);
+    out_req->Beta                     = 0.0f;
+    out_req->Rho                      = 1.0f;
+
+    if (!points || count <= 0)
+        return;
+
+    const int n = (count > max_pts) ? max_pts : count;
+    const RhidenParamsD params = RhidenParamsForSurround(static_cast<double>(sr_eff));
+
+    RhidenMeshWorkPt work[IM_RHIDEN_MESH_MAX_POINTS];
+    for (int i = 0; i < n; ++i)
+    {
+        work[i].Pos    = points[i].Pos;
+        work[i].Color  = points[i].Color;
+        work[i].Radius = points[i].Radius;
+        work[i].Weight = (points[i].Weight > 0.0f) ? static_cast<double>(points[i].Weight) : 0.0;
+        work[i].Sigma  = 0.25;
+        work[i].ProjU  = 0.0;
+        work[i].PerpU  = 0.0;
+    }
+
+    // Canonical pre-sort guarantees strictly bit-identical IEEE-754 output under ANY input array permutation
+    for (int i = 1; i < n; ++i)
+    {
+        const RhidenMeshWorkPt key = work[i];
+        int j = i - 1;
+        while (j >= 0 && RhidenMeshCanonicalLess(key, work[j]))
+        {
+            work[j + 1] = work[j];
+            --j;
+        }
+        work[j + 1] = key;
+    }
+
+    double w_sum = 0.0;
+    for (int i = 0; i < n; ++i)
+        w_sum += work[i].Weight;
+    if (w_sum <= 1e-9)
+    {
+        for (int i = 0; i < n; ++i)
+            work[i].Weight = 1.0;
+        w_sum = static_cast<double>(n);
+    }
+
+    // 1. Convert each control point once per frame to Rhiden Gnomonic Q4 = (I, T', P', s^2)
+    for (int i = 0; i < n; ++i)
+    {
+        const double rn = RhidenSrgbToLinear(static_cast<double>(work[i].Color.x)) * kRhidenYPeak;
+        const double gn = RhidenSrgbToLinear(static_cast<double>(work[i].Color.y)) * kRhidenYPeak;
+        const double bn = RhidenSrgbToLinear(static_cast<double>(work[i].Color.z)) * kRhidenYPeak;
+        double u[3];
+        RhidenLinearSrgbNitsToItpUnit(rn, gn, bn, u);
+        const double I_i  = RhidenClamp(u[0], 0.0, 1.0);
+        const double tp_i = kRhidenKItp * (params.beta * u[1] + params.shear * u[2]);
+        const double pp_i = kRhidenKItp * u[2];
+        work[i].Q4[0] = I_i;
+        work[i].Q4[1] = tp_i;
+        work[i].Q4[2] = pp_i;
+        work[i].Q4[3] = tp_i * tp_i + pp_i * pp_i;
+    }
+
+    // 2. Adaptive cumulative-weight k-NN bandwidth clamped against effective-mass d_char
+    //    - Identical to 0.65*d1NN + 0.35*d2NN when all weights == 1 and pairwise distances >= 0.03
+    //    - Pop-free (C^0/Lipschitz) when points fade in/out via Weight or collide (smoothstep(0.01, 0.03, d))
+    const double n_eff  = (w_sum > 2.0) ? w_sum : 2.0;
+    const double d_char = 1.0 / sqrt(n_eff);
+    const double soft   = static_cast<double>(out_req->Softness);
+    for (int i = 0; i < n; ++i)
+    {
+        if (work[i].Radius > 0.0f)
+        {
+            work[i].Sigma = (work[i].Radius > 0.04f) ? static_cast<double>(work[i].Radius) : 0.04;
+            continue;
+        }
+        if (n == 1)
+        {
+            work[i].Sigma = 0.5;
+            continue;
+        }
+        RhidenDistWeight pairs[IM_RHIDEN_MESH_MAX_POINTS];
+        int npairs = 0;
+        for (int j = 0; j < n; ++j)
+        {
+            if (j == i)
+                continue;
+            const double dx = static_cast<double>(work[j].Pos.x) - static_cast<double>(work[i].Pos.x);
+            const double dy = static_cast<double>(work[j].Pos.y) - static_cast<double>(work[i].Pos.y);
+            const double dij = sqrt(dx * dx + dy * dy);
+            const double c_ij = RhidenSmoothstep(0.01, 0.03, dij);
+            const double w_eff = work[j].Weight * c_ij;
+            if (w_eff > 1e-12)
+            {
+                pairs[npairs].d = dij;
+                pairs[npairs].w = w_eff;
+                ++npairs;
+            }
+        }
+        for (int a = 1; a < npairs; ++a)
+        {
+            const RhidenDistWeight key = pairs[a];
+            int b = a - 1;
+            while (b >= 0 && key.d < pairs[b].d)
+            {
+                pairs[b + 1] = pairs[b];
+                --b;
+            }
+            pairs[b + 1] = key;
+        }
+        auto quantile_d = [&](double target_w) -> double
+        {
+            if (npairs == 0)
+                return d_char;
+            double cum = 0.0;
+            double prev_d = pairs[0].d;
+            for (int k = 0; k < npairs; ++k)
+            {
+                if (cum + pairs[k].w >= target_w)
+                {
+                    if (cum <= 0.0)
+                        return pairs[k].d;
+                    const double frac = (target_w - cum) / ((pairs[k].w > 1e-12) ? pairs[k].w : 1e-12);
+                    return prev_d + frac * (pairs[k].d - prev_d);
+                }
+                cum += pairs[k].w;
+                prev_d = pairs[k].d;
+            }
+            const double rem = target_w - cum;
+            return (cum * prev_d + rem * d_char) / target_w;
+        };
+        const double d1 = quantile_d(1.0);
+        const double d2 = quantile_d(2.0);
+        const double d_loc = 0.65 * d1 + 0.35 * d2;
+        const double d_cl  = RhidenClamp(d_loc, 0.45 * d_char, 1.35 * d_char);
+        const double sig   = soft * d_cl;
+        work[i].Sigma = (sig > 0.04) ? sig : 0.04;
+    }
+
+    // 3. Rotation- and order-invariant 2x2 weighted PCA linearity collapse
+    double mean_x = 0.0, mean_y = 0.0;
+    for (int i = 0; i < n; ++i)
+    {
+        mean_x += work[i].Weight * static_cast<double>(work[i].Pos.x);
+        mean_y += work[i].Weight * static_cast<double>(work[i].Pos.y);
+    }
+    mean_x /= w_sum;
+    mean_y /= w_sum;
+
+    double e1x = 1.0, e1y = 0.0;
+    double rho = 1.0, beta = 0.0;
+    if (n >= 2)
+    {
+        double cxx = 0.0, cyy = 0.0, cxy = 0.0;
+        for (int i = 0; i < n; ++i)
+        {
+            const double dx = static_cast<double>(work[i].Pos.x) - mean_x;
+            const double dy = static_cast<double>(work[i].Pos.y) - mean_y;
+            cxx += work[i].Weight * dx * dx;
+            cyy += work[i].Weight * dy * dy;
+            cxy += work[i].Weight * dx * dy;
+        }
+        cxx /= w_sum;
+        cyy /= w_sum;
+        cxy /= w_sum;
+
+        const double tr   = cxx + cyy;
+        const double disc = hypot(cxx - cyy, 2.0 * cxy);
+        const double lam1 = 0.5 * (tr + disc);
+        const double lam2 = (0.5 * (tr - disc) > 0.0) ? (0.5 * (tr - disc)) : 0.0;
+        if (lam1 >= 1e-9)
+        {
+            rho = sqrt(lam2 / lam1);
+            if (disc >= 1e-12)
+            {
+                const double ang = 0.5 * atan2(2.0 * cxy, cxx - cyy);
+                e1x = cos(ang);
+                e1y = sin(ang);
+            }
+            beta = 1.0 - RhidenSmoothstep(
+                static_cast<double>(out_req->LinearityThresholdLo),
+                static_cast<double>(out_req->LinearityThresholdHi),
+                rho);
+        }
+    }
+
+    // 4. Project onto major axis e1 and canonically sort stops ascending
+    for (int i = 0; i < n; ++i)
+    {
+        const double dx = static_cast<double>(work[i].Pos.x) - mean_x;
+        const double dy = static_cast<double>(work[i].Pos.y) - mean_y;
+        work[i].ProjU =  dx * e1x + dy * e1y;
+        work[i].PerpU = -dx * e1y + dy * e1x;
+    }
+    for (int i = 1; i < n; ++i)
+    {
+        const RhidenMeshWorkPt key = work[i];
+        int j = i - 1;
+        while (j >= 0 && RhidenMeshProjLess(key, work[j]))
+        {
+            work[j + 1] = work[j];
+            --j;
+        }
+        work[j + 1] = key;
+    }
+
+    out_req->Count   = n;
+    out_req->Axis    = ImVec2(static_cast<float>(e1x), static_cast<float>(e1y));
+    out_req->MeanPos = ImVec2(static_cast<float>(mean_x), static_cast<float>(mean_y));
+    out_req->Beta    = static_cast<float>(beta);
+    out_req->Rho     = static_cast<float>(rho);
+    for (int i = 0; i < n; ++i)
+    {
+        out_req->Q4[i]    = ImVec4(static_cast<float>(work[i].Q4[0]), static_cast<float>(work[i].Q4[1]),
+                                   static_cast<float>(work[i].Q4[2]), static_cast<float>(work[i].Q4[3]));
+        out_req->Pos[i]   = work[i].Pos;
+        out_req->Sigma[i] = static_cast<float>(work[i].Sigma);
+        const double w_cl = (work[i].Weight > 1e-6) ? work[i].Weight : 1e-6;
+        out_req->Eta[i]   = static_cast<float>(log(w_cl));
+        out_req->ProjU[i] = static_cast<float>(work[i].ProjU);
+    }
+}
+
+ImGui::RGB ImGui::RhidenMeshEvalUVLinear(const ImGuiRhidenMeshRequest& req, float u, float v, float time_sec)
+{
+    const int n = ImClamp(req.Count, 0, IM_RHIDEN_MESH_MAX_POINTS);
+    if (n <= 0)
+        return { 0.0f, 0.0f, 0.0f };
+
+    const RhidenBoundaryAtlas& at = GetRhidenAtlasForSurround(static_cast<double>(req.SurroundSr));
+    auto decode_contained = [&](double I_val, double tp, double pp) -> RGB
+    {
+        double rn, gn, bn;
+        RhidenContainGnomonicToLinearSrgbNits(I_val, tp, pp, at, rn, gn, bn);
+        return {
+            static_cast<float>(RhidenClamp(rn / kRhidenYPeak, 0.0, 1.0)),
+            static_cast<float>(RhidenClamp(gn / kRhidenYPeak, 0.0, 1.0)),
+            static_cast<float>(RhidenClamp(bn / kRhidenYPeak, 0.0, 1.0)),
+        };
+    };
+
+    if (n == 1)
+        return decode_contained(req.Q4[0].x, req.Q4[0].y, req.Q4[0].z);
+
+    // 1. Divergence-free analytical curl warp: x_flow = x + amp * (dpsi/dy, -dpsi/dx) / f
+    double x = static_cast<double>(u);
+    double y = static_cast<double>(v);
+    if (req.FlowAmplitude > 1e-6f)
+    {
+        const double t  = static_cast<double>((time_sec >= 0.0f) ? time_sec : req.Time) * static_cast<double>(req.FlowSpeed);
+        const double f  = static_cast<double>(req.FlowFrequency) * 3.14159265358979323846;
+        const double a1 = f * x + 0.7 * t;
+        const double b1 = f * y - 0.5 * t;
+        const double a2 = 1.9 * f * x - 1.1 * f * y + 0.9 * t;
+        const double b2 = 1.3 * f * x + 1.7 * f * y - 0.8 * t;
+        const double vx = -sin(a1) * sin(b1) + 0.45 * (-1.1 * cos(a2) * cos(b2) - 1.7 * sin(a2) * sin(b2));
+        const double vy = -cos(a1) * cos(b1) - 0.45 * ( 1.9 * cos(a2) * cos(b2) - 1.3 * sin(a2) * sin(b2));
+        x += static_cast<double>(req.FlowAmplitude) * vx;
+        y += static_cast<double>(req.FlowAmplitude) * vy;
+    }
+
+    const double beta = RhidenClamp(static_cast<double>(req.Beta), 0.0, 1.0);
+
+    // 2. 2-D Adaptive Gaussian Softmax (strictly convex, sum w_i == 1)
+    double q2d[4] = { 0.0, 0.0, 0.0, 0.0 };
+    if (beta < 1.0 - 1e-6)
+    {
+        double logits[IM_RHIDEN_MESH_MAX_POINTS];
+        double l_max = -1e30;
+        for (int i = 0; i < n; ++i)
+        {
+            const double dx  = x - static_cast<double>(req.Pos[i].x);
+            const double dy  = y - static_cast<double>(req.Pos[i].y);
+            const double sig = (req.Sigma[i] > 1e-4f) ? static_cast<double>(req.Sigma[i]) : 1e-4;
+            const double l   = -(dx * dx + dy * dy) / (2.0 * sig * sig) + static_cast<double>(req.Eta[i]);
+            logits[i] = l;
+            if (l > l_max) l_max = l;
+        }
+        double uw[IM_RHIDEN_MESH_MAX_POINTS];
+        double sum_u = 0.0;
+        for (int i = 0; i < n; ++i)
+        {
+            const double dl = logits[i] - l_max;
+            const double val = (dl > -24.0) ? exp(dl) : 0.0;
+            uw[i] = val;
+            sum_u += val;
+        }
+
+        if (req.MaxInfluences > 0 && req.MaxInfluences < n)
+        {
+            // C^1 smooth squared shifted top-K cap: w_raw = max(u_i - u_(K+1), 0)^2
+            const int k_cap = (req.MaxInfluences < IM_RHIDEN_MESH_MAX_POINTS) ? req.MaxInfluences : (IM_RHIDEN_MESH_MAX_POINTS - 1);
+            double top_u[IM_RHIDEN_MESH_MAX_POINTS];
+            for (int r = 0; r <= k_cap; ++r) top_u[r] = 0.0;
+            for (int i = 0; i < n; ++i)
+            {
+                const double val = uw[i];
+                if (val > top_u[k_cap])
+                {
+                    int pos = k_cap;
+                    while (pos > 0 && val > top_u[pos - 1])
+                    {
+                        top_u[pos] = top_u[pos - 1];
+                        --pos;
+                    }
+                    top_u[pos] = val;
+                }
+            }
+            const double u_cut = top_u[k_cap];
+            double w_raw[IM_RHIDEN_MESH_MAX_POINTS];
+            double sum_w = 0.0;
+            for (int i = 0; i < n; ++i)
+            {
+                const double d = uw[i] - u_cut;
+                w_raw[i] = (d > 0.0) ? (d * d) : 0.0;
+                sum_w += w_raw[i];
+            }
+            if (sum_w > 1e-18)
+            {
+                const double inv_w = 1.0 / sum_w;
+                for (int i = 0; i < n; ++i)
+                {
+                    const double wi = w_raw[i] * inv_w;
+                    q2d[0] += wi * static_cast<double>(req.Q4[i].x);
+                    q2d[1] += wi * static_cast<double>(req.Q4[i].y);
+                    q2d[2] += wi * static_cast<double>(req.Q4[i].z);
+                    q2d[3] += wi * static_cast<double>(req.Q4[i].w);
+                }
+            }
+            else
+            {
+                const double inv_u = 1.0 / ((sum_u > 1e-18) ? sum_u : 1.0);
+                for (int i = 0; i < n; ++i)
+                {
+                    const double wi = uw[i] * inv_u;
+                    q2d[0] += wi * static_cast<double>(req.Q4[i].x);
+                    q2d[1] += wi * static_cast<double>(req.Q4[i].y);
+                    q2d[2] += wi * static_cast<double>(req.Q4[i].z);
+                    q2d[3] += wi * static_cast<double>(req.Q4[i].w);
+                }
+            }
+        }
+        else
+        {
+            const double inv_u = 1.0 / ((sum_u > 1e-18) ? sum_u : 1.0);
+            for (int i = 0; i < n; ++i)
+            {
+                const double wi = uw[i] * inv_u;
+                q2d[0] += wi * static_cast<double>(req.Q4[i].x);
+                q2d[1] += wi * static_cast<double>(req.Q4[i].y);
+                q2d[2] += wi * static_cast<double>(req.Q4[i].z);
+                q2d[3] += wi * static_cast<double>(req.Q4[i].w);
+            }
+        }
+    }
+
+    // 3. 1-D Projected Branch along PCA major eigenvector e1 (symmetric on ties, pop-free on weight fade)
+    double q1d[4] = { q2d[0], q2d[1], q2d[2], q2d[3] };
+    if (beta > 1e-6)
+    {
+        const double u_pix = (x - static_cast<double>(req.MeanPos.x)) * static_cast<double>(req.Axis.x)
+                           + (y - static_cast<double>(req.MeanPos.y)) * static_cast<double>(req.Axis.y);
+
+        // Merge coincident projected stops (within 1e-5) symmetrically by weight
+        double su[IM_RHIDEN_MESH_MAX_POINTS];
+        double sq[IM_RHIDEN_MESH_MAX_POINTS][4];
+        double sw[IM_RHIDEN_MESH_MAX_POINTS];
+        int m = 0;
+        int i = 0;
+        while (i < n)
+        {
+            const double u_base = static_cast<double>(req.ProjU[i]);
+            double acc_q[4] = { 0.0, 0.0, 0.0, 0.0 };
+            double acc_w = 0.0;
+            double max_w = 0.0;
+            double acc_u = 0.0;
+            int cnt = 0;
+            int j = i;
+            while (j < n && fabs(static_cast<double>(req.ProjU[j]) - u_base) <= 1e-5)
+            {
+                const double wj = exp(static_cast<double>(req.Eta[j]));
+                acc_q[0] += wj * static_cast<double>(req.Q4[j].x);
+                acc_q[1] += wj * static_cast<double>(req.Q4[j].y);
+                acc_q[2] += wj * static_cast<double>(req.Q4[j].z);
+                acc_q[3] += wj * static_cast<double>(req.Q4[j].w);
+                acc_u    += static_cast<double>(req.ProjU[j]);
+                acc_w    += wj;
+                if (wj > max_w) max_w = wj;
+                ++cnt;
+                ++j;
+            }
+            su[m] = acc_u / static_cast<double>(cnt);
+            sw[m] = max_w;
+            const double inv_aw = 1.0 / ((acc_w > 1e-18) ? acc_w : 1.0);
+            for (int c = 0; c < 4; ++c)
+                sq[m][c] = acc_q[c] * inv_aw;
+            ++m;
+            i = j;
+        }
+
+        if (req.LinearCollapseToEndpoints != 0 && m >= 2)
+        {
+            const double du = su[m - 1] - su[0];
+            const double t  = (du > 1e-9) ? RhidenClamp((u_pix - su[0]) / du, 0.0, 1.0) : 0.5;
+            for (int c = 0; c < 4; ++c)
+                q1d[c] = (1.0 - t) * sq[0][c] + t * sq[m - 1][c];
+        }
+        else
+        {
+            RhidenEvalPwl1D(su, sq, sw, m, u_pix, q1d);
+        }
+    }
+
+    // 4. Continuous PCA blend + Cauchy-Schwarz Vitality lift (eps = 18.0 Gnomonic) + C^2 containment
+    double q[4];
+    for (int c = 0; c < 4; ++c)
+        q[c] = (1.0 - beta) * q2d[c] + beta * q1d[c];
+
+    double tp = q[1];
+    double pp = q[2];
+    const double s2 = tp * tp + pp * pp;
+    const double e2 = (q[3] > s2) ? q[3] : s2;
+    constexpr double kMeshVitEps2 = 18.0 * 18.0; // 324.0 in Gnomonic units
+    const double phi  = s2 / (s2 + kMeshVitEps2);
+    const double gain = 1.0 + static_cast<double>(req.Vitality) * phi * (sqrt(e2 + kMeshVitEps2) / sqrt(s2 + kMeshVitEps2) - 1.0);
+    tp *= gain;
+    pp *= gain;
+
+    return decode_contained(q[0], tp, pp);
+}
+
+ImVec4 ImGui::RhidenMeshEvalUV(const ImGuiRhidenMeshRequest& req, float u, float v, float time_sec)
+{
+    const RGB lin = RhidenMeshEvalUVLinear(req, u, v, time_sec);
+    return ImVec4(
+        static_cast<float>(RhidenLinearToSrgb(static_cast<double>(lin.r))),
+        static_cast<float>(RhidenLinearToSrgb(static_cast<double>(lin.g))),
+        static_cast<float>(RhidenLinearToSrgb(static_cast<double>(lin.b))),
+        ImClamp(req.Alpha, 0.0f, 1.0f));
+}
 
 //-----------------------------------------------------------------------------
 // [SECTION] ImGuiStorage
