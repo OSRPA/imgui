@@ -179,7 +179,7 @@ vec3 contain_gnomonic_to_lin_srgb(float I_in, float tp, float pp, RParams p) {
     float r_out = r_in;
     if (u > CONTAIN_U0) {
         float w = 1.0 - CONTAIN_U0;
-        float u_out = CONTAIN_U0 + w * tanh((u - CONTAIN_U0) / w);
+        float u_out = CONTAIN_U0 + w * tanh(clamp((u - CONTAIN_U0) / w, -20.0, 20.0));
         r_out = u_out * r_lim;
     }
     float arg = clamp(p.ac * r_out / si, 0.0, SINH_CLAMP);
@@ -188,17 +188,28 @@ vec3 contain_gnomonic_to_lin_srgb(float I_in, float tp, float pp, RParams p) {
     return clamp(gnomonic_to_lin_srgb(I, scale * tp, scale * pp, p), vec3(0.0), vec3(1.0));
 }
 
-// Analytical divergence-free curl warp: x_flow = x + amp * (dpsi/dy, -dpsi/dx) / f
-vec2 curl_warp(vec2 uv, float amp, float freq, float phase) {
-    if (amp <= 1e-6) return uv;
-    float f  = freq * PI;
-    float a1 = f * uv.x + 0.7 * phase;
-    float b1 = f * uv.y - 0.5 * phase;
-    float a2 = 1.9 * f * uv.x - 1.1 * f * uv.y + 0.9 * phase;
-    float b2 = 1.3 * f * uv.x + 1.7 * f * uv.y - 0.8 * phase;
+// Analytical divergence-free curl velocity: v = (dpsi/dy, -dpsi/dx) / f
+vec2 curl_vel(vec2 p, float f, float phase) {
+    float a1 = f * p.x + 0.7 * phase;
+    float b1 = f * p.y - 0.5 * phase;
+    float a2 = 1.9 * f * p.x - 1.1 * f * p.y + 0.9 * phase;
+    float b2 = 1.3 * f * p.x + 1.7 * f * p.y - 0.8 * phase;
     float vx = -sin(a1) * sin(b1) + 0.45 * (-1.1 * cos(a2) * cos(b2) - 1.7 * sin(a2) * sin(b2));
     float vy = -cos(a1) * cos(b1) - 0.45 * ( 1.9 * cos(a2) * cos(b2) - 1.3 * sin(a2) * sin(b2));
-    return uv + amp * vec2(vx, vy);
+    return vec2(vx, vy);
+}
+
+// 2-step RK2 midpoint curl advection with continuous area-preserving [0, 1]^2 mirror fold
+vec2 curl_warp(vec2 uv, float amp, float freq, float phase) {
+    if (amp <= 1e-6) return uv;
+    float f = freq * PI;
+    float h = 0.5 * amp;
+    vec2 p = uv;
+    vec2 v0 = curl_vel(p, f, phase);
+    p += h * curl_vel(p + 0.5 * h * v0, f, phase);
+    vec2 v1 = curl_vel(p, f, phase);
+    p += h * curl_vel(p + 0.5 * h * v1, f, phase);
+    return vec2(1.0) - abs(mod(p, 2.0) - vec2(1.0));
 }
 
 // Evaluate piecewise-linear 1-D stops along sorted PCA axis (O(1) registers, tie-symmetric)
@@ -330,7 +341,7 @@ float sd_rounded_box(vec2 p, vec2 half_sz, float r_in) {
 
 float gaussian_aa_cov(float signed_d, float px_w) {
     float x = signed_d / max(0.6364 * px_w, 1e-4);
-    float erf_x = tanh(1.12837917 * x * (1.0 + 0.044715 * x * x));
+    float erf_x = tanh(clamp(1.12837917 * x * (1.0 + 0.044715 * x * x), -20.0, 20.0));
     return clamp(0.5 - 0.5 * erf_x, 0.0, 1.0);
 }
 

@@ -11662,7 +11662,7 @@ bool ImGui::RhidenMeshEditor(const char* id, const ImVec2& size, ImGuiRhidenMesh
         }
     }
 
-    if (canvas_hovered && hovered_idx >= 0 && *count > 2 && IsMouseClicked(ImGuiMouseButton_Right))
+    if (canvas_hovered && hovered_idx >= 0 && *count > 1 && IsMouseClicked(ImGuiMouseButton_Right))
     {
         for (int i = hovered_idx; i < *count - 1; ++i)
             points[i] = points[i + 1];
@@ -11738,7 +11738,7 @@ bool ImGui::RhidenMeshEditor(const char* id, const ImVec2& size, ImGuiRhidenMesh
             changed = true;
         }
         SameLine();
-        if (Button("- Remove") && *count > 2)
+        if (Button("- Remove") && *count > 1)
         {
             for (int i = sel_idx; i < *count - 1; ++i)
                 points[i] = points[i + 1];
@@ -11757,10 +11757,12 @@ bool ImGui::RhidenMeshEditor(const char* id, const ImVec2& size, ImGuiRhidenMesh
     }
     if (style != NULL)
     {
-        if (SliderFloat("Softness", &st.Softness, 0.20f, 1.40f, "%.2f")) changed = true;
+        if (SliderFloat("Softness", &st.Softness, 0.25f, 2.20f, "%.2f")) changed = true;
         if (SliderFloat("Vitality", &st.Vitality, 0.00f, 1.00f, "%.2f")) changed = true;
-        if (SliderFloat("Flow Amp", &st.FlowAmplitude, 0.00f, 0.20f, "%.3f")) changed = true;
+        if (SliderFloat("Flow Amp", &st.FlowAmplitude, 0.00f, 0.85f, "%.3f")) changed = true;
+        if (SliderFloat("Flow Speed", &st.FlowSpeed, 0.00f, 8.00f, "%.2f")) changed = true;
         if (SliderFloat("Flow Freq", &st.FlowFrequency, 0.50f, 5.00f, "%.2f")) changed = true;
+        if (SliderInt("Max Influences", &st.MaxInfluences, 0, 16, st.MaxInfluences <= 0 ? "All" : "%d")) changed = true;
         if (Checkbox("Collapse to Endpoints Only", &st.LinearCollapseToEndpoints)) changed = true;
     }
     PopItemWidth();

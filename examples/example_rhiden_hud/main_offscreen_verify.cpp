@@ -1028,6 +1028,52 @@ static bool RunRhidenSelfTests()
         check(max_div < 1e-5 && vit_oog == 0 && max_vit_dh < 0.05f, b);
     }
 
+    // 5i. High-amplitude 2-step RK2 curl advection + mirror fold (N=24, amp=0.65, speed=6.0):
+    //     0% OOG, 0 NaN, bit-identical order independence, and strong visible temporal flow travel
+    {
+        ImGuiRhidenMeshPoint cloud24[24], cloud24_rev[24];
+        uint32_t rng = 777123u;
+        auto nf = [&]() -> float { rng = rng * 1664525u + 1013904223u; return (float)(rng >> 8) / 16777216.0f; };
+        for (int i = 0; i < 24; ++i)
+            cloud24[i] = ImGuiRhidenMeshPoint(ImVec2(0.06f + 0.88f * nf(), 0.06f + 0.88f * nf()), mesh_pal8[i % 8]);
+        for (int i = 0; i < 24; ++i)
+            cloud24_rev[i] = cloud24[23 - i];
+
+        ImGuiRhidenMeshStyle st_t0, st_t1;
+        st_t0.FlowAmplitude = 0.65f; st_t0.FlowSpeed = 6.0f; st_t0.FlowFrequency = 2.0f; st_t0.Time = 0.0f;
+        st_t1 = st_t0; st_t1.Time = 0.35f;
+
+        ImGuiRhidenMeshRequest rq0, rq0_rev, rq1;
+        ImGui::RhidenMeshSolve(cloud24,     24, &st_t0, &rq0,     1.0f);
+        ImGui::RhidenMeshSolve(cloud24_rev, 24, &st_t0, &rq0_rev, 1.0f);
+        ImGui::RhidenMeshSolve(cloud24,     24, &st_t1, &rq1,     1.0f);
+
+        int oog_cnt = 0, nan_cnt = 0, bit_err = 0;
+        double sum_jnd = 0.0;
+        constexpr int kG = 12;
+        for (int y = 0; y < kG; ++y)
+        {
+            for (int x = 0; x < kG; ++x)
+            {
+                const float u = ((float)x + 0.5f) / (float)kG, v = ((float)y + 0.5f) / (float)kG;
+                const ImGui::RGB c0  = ImGui::RhidenMeshEvalUVLinear(rq0,     u, v);
+                const ImGui::RGB c0r = ImGui::RhidenMeshEvalUVLinear(rq0_rev, u, v);
+                const ImGui::RGB c1  = ImGui::RhidenMeshEvalUVLinear(rq1,     u, v);
+                if (memcmp(&c0, &c0r, sizeof(c0)) != 0) ++bit_err;
+                if (!isfinite(c0.r) || !isfinite(c0.g) || !isfinite(c0.b) || !isfinite(c1.r) || !isfinite(c1.g) || !isfinite(c1.b))
+                    ++nan_cnt;
+                if (c1.r < -1e-5f || c1.g < -1e-5f || c1.b < -1e-5f || c1.r > 1.00001f || c1.g > 1.00001f || c1.b > 1.00001f)
+                    ++oog_cnt;
+                sum_jnd += ImGui::ColorRhidenDistance(ImGui::RhidenMeshEvalUV(rq0, u, v), ImGui::RhidenMeshEvalUV(rq1, u, v), 1.0f);
+            }
+        }
+        const double mean_jnd = sum_jnd / (double)(kG * kG);
+        char b[200];
+        snprintf(b, sizeof(b), "Mesh high-amp RK2 curl flow (N=24, amp=0.65, spd=6.0, dt=0.35s): mean_dJND=%.1f, OOG=%d, NaN=%d, bit_err=%d",
+                 mean_jnd, oog_cnt, nan_cnt, bit_err);
+        check(mean_jnd > 8.0 && oog_cnt == 0 && nan_cnt == 0 && bit_err == 0, b);
+    }
+
     return ok;
 }
 

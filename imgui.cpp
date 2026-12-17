@@ -5510,21 +5510,40 @@ ImGui::RGB ImGui::RhidenMeshEvalUVLinear(const ImGuiRhidenMeshRequest& req, floa
     if (n == 1)
         return decode_contained(req.Q4[0].x, req.Q4[0].y, req.Q4[0].z);
 
-    // 1. Divergence-free analytical curl warp: x_flow = x + amp * (dpsi/dy, -dpsi/dx) / f
+    // 1. Divergence-free analytical curl warp: 2-step RK2 midpoint advection along (dpsi/dy, -dpsi/dx) / f
+    //    with area-preserving continuous mirror fold into [0, 1]^2 so high-amplitude flow swirls richly through
+    //    all control points without stalling on exterior edges.
     double x = static_cast<double>(u);
     double y = static_cast<double>(v);
     if (req.FlowAmplitude > 1e-6f)
     {
-        const double t  = static_cast<double>((time_sec >= 0.0f) ? time_sec : req.Time) * static_cast<double>(req.FlowSpeed);
-        const double f  = static_cast<double>(req.FlowFrequency) * 3.14159265358979323846;
-        const double a1 = f * x + 0.7 * t;
-        const double b1 = f * y - 0.5 * t;
-        const double a2 = 1.9 * f * x - 1.1 * f * y + 0.9 * t;
-        const double b2 = 1.3 * f * x + 1.7 * f * y - 0.8 * t;
-        const double vx = -sin(a1) * sin(b1) + 0.45 * (-1.1 * cos(a2) * cos(b2) - 1.7 * sin(a2) * sin(b2));
-        const double vy = -cos(a1) * cos(b1) - 0.45 * ( 1.9 * cos(a2) * cos(b2) - 1.3 * sin(a2) * sin(b2));
-        x += static_cast<double>(req.FlowAmplitude) * vx;
-        y += static_cast<double>(req.FlowAmplitude) * vy;
+        const double t   = static_cast<double>((time_sec >= 0.0f) ? time_sec : req.Time) * static_cast<double>(req.FlowSpeed);
+        const double f   = static_cast<double>(req.FlowFrequency) * 3.14159265358979323846;
+        const double h   = 0.5 * static_cast<double>(req.FlowAmplitude);
+        auto curl_vel = [&](double px, double py, double& out_vx, double& out_vy)
+        {
+            const double a1 = f * px + 0.7 * t;
+            const double b1 = f * py - 0.5 * t;
+            const double a2 = 1.9 * f * px - 1.1 * f * py + 0.9 * t;
+            const double b2 = 1.3 * f * px + 1.7 * f * py - 0.8 * t;
+            out_vx = -sin(a1) * sin(b1) + 0.45 * (-1.1 * cos(a2) * cos(b2) - 1.7 * sin(a2) * sin(b2));
+            out_vy = -cos(a1) * cos(b1) - 0.45 * ( 1.9 * cos(a2) * cos(b2) - 1.3 * sin(a2) * sin(b2));
+        };
+        auto mirror01 = [](double v_in) -> double
+        {
+            const double m = v_in - 2.0 * floor(v_in * 0.5);
+            return 1.0 - fabs(m - 1.0);
+        };
+        for (int step = 0; step < 2; ++step)
+        {
+            double vx0, vy0, vx1, vy1;
+            curl_vel(x, y, vx0, vy0);
+            curl_vel(x + 0.5 * h * vx0, y + 0.5 * h * vy0, vx1, vy1);
+            x += h * vx1;
+            y += h * vy1;
+        }
+        x = mirror01(x);
+        y = mirror01(y);
     }
 
     const double beta = RhidenClamp(static_cast<double>(req.Beta), 0.0, 1.0);
