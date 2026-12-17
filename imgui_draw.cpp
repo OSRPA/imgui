@@ -2947,6 +2947,742 @@ void ImDrawList::AddBezierQuadratic(const ImVec2& p1, const ImVec2& p2, const Im
     PathStroke(col, thickness, flags);
 }
 
+//-----------------------------------------------------------------------------
+// [SECTION] Rhiden Option 1 Perceptual Geodesic & Glass ImDrawList Primitives
+//-----------------------------------------------------------------------------
+
+static inline ImU32 RhidenScaleAlphaU32(ImU32 col, float mul)
+{
+    const int a = (int)(((col >> IM_COL32_A_SHIFT) & 0xFF) * ImClamp(mul, 0.0f, 1.0f) + 0.5f);
+    return (col & ~IM_COL32_A_MASK) | ((ImU32)ImClamp(a, 0, 255) << IM_COL32_A_SHIFT);
+}
+
+// Compute horizontal chord [out_x0, out_x1] inside a rounded rectangle at scanline y
+static inline void RhidenRoundedRectChordX(const ImVec2& p_min, const ImVec2& p_max, float r_tl, float r_tr, float r_br, float r_bl, float y, float& out_x0, float& out_x1)
+{
+    float x0 = p_min.x;
+    float x1 = p_max.x;
+    if (r_tl > 0.0f && y < p_min.y + r_tl)
+    {
+        const float dy = (p_min.y + r_tl) - y;
+        const float dx = ImSqrt(ImMax(0.0f, r_tl * r_tl - dy * dy));
+        x0 = ImMax(x0, p_min.x + r_tl - dx);
+    }
+    if (r_bl > 0.0f && y > p_max.y - r_bl)
+    {
+        const float dy = y - (p_max.y - r_bl);
+        const float dx = ImSqrt(ImMax(0.0f, r_bl * r_bl - dy * dy));
+        x0 = ImMax(x0, p_min.x + r_bl - dx);
+    }
+    if (r_tr > 0.0f && y < p_min.y + r_tr)
+    {
+        const float dy = (p_min.y + r_tr) - y;
+        const float dx = ImSqrt(ImMax(0.0f, r_tr * r_tr - dy * dy));
+        x1 = ImMin(x1, p_max.x - r_tr + dx);
+    }
+    if (r_br > 0.0f && y > p_max.y - r_br)
+    {
+        const float dy = y - (p_max.y - r_br);
+        const float dx = ImSqrt(ImMax(0.0f, r_br * r_br - dy * dy));
+        x1 = ImMin(x1, p_max.x - r_br + dx);
+    }
+    if (x1 < x0)
+        x0 = x1 = 0.5f * (x0 + x1);
+    out_x0 = x0;
+    out_x1 = x1;
+}
+
+// Build rounded rectangle perimeter polyline + normalized (u,v) + corner-proximity taper factor
+static void RhidenBuildRoundedRectPerimeter(
+    const ImVec2& p_min, const ImVec2& p_max, float rounding, ImDrawFlags flags, int side_segments,
+    ImVector<ImVec2>& out_pts, ImVector<ImVec2>& out_uvs, ImVector<float>& out_corner_w)
+{
+    out_pts.resize(0);
+    out_uvs.resize(0);
+    out_corner_w.resize(0);
+    const float w = p_max.x - p_min.x;
+    const float h = p_max.y - p_min.y;
+    if (w <= 0.0f || h <= 0.0f)
+        return;
+
+    if ((flags & ImDrawFlags_RoundMask_) == 0)
+        flags |= ImDrawFlags_RoundAll;
+    float r = ((flags & ImDrawFlags_RoundMask_) == ImDrawFlags_RoundNone) ? 0.0f : ImMax(0.0f, rounding);
+    r = ImMin(r, 0.5f * ImMin(w, h));
+    const float r_tl = (flags & ImDrawFlags_RoundTopLeft)     ? r : 0.0f;
+    const float r_tr = (flags & ImDrawFlags_RoundTopRight)    ? r : 0.0f;
+    const float r_br = (flags & ImDrawFlags_RoundBottomRight) ? r : 0.0f;
+    const float r_bl = (flags & ImDrawFlags_RoundBottomLeft)  ? r : 0.0f;
+
+    const int seg_edge = ImClamp(side_segments, 2, 48);
+    const int seg_arc  = (r > 0.5f) ? ImClamp((int)(r * 2.5f) + 8, 12, 32) : 0;
+
+    auto push_pt = [&](float x, float y, float cw)
+    {
+        if (out_pts.Size > 0)
+        {
+            const ImVec2& prev = out_pts.back();
+            if ((prev.x - x) * (prev.x - x) + (prev.y - y) * (prev.y - y) < 1e-6f)
+                return;
+        }
+        out_pts.push_back(ImVec2(x, y));
+        out_uvs.push_back(ImVec2(ImClamp((x - p_min.x) / w, 0.0f, 1.0f), ImClamp((y - p_min.y) / h, 0.0f, 1.0f)));
+        out_corner_w.push_back(cw);
+    };
+
+    auto emit_arc = [&](float cx, float cy, float rad, float a0, float a1)
+    {
+        if (rad <= 0.5f || seg_arc <= 0)
+        {
+            push_pt(cx, cy, 1.0f);
+            return;
+        }
+        for (int i = 0; i <= seg_arc; ++i)
+        {
+            const float a = a0 + (a1 - a0) * ((float)i / (float)seg_arc);
+            push_pt(cx + ImCos(a) * rad, cy + ImSin(a) * rad, 1.0f);
+        }
+    };
+
+    auto emit_edge = [&](ImVec2 a, ImVec2 b)
+    {
+        for (int i = 1; i < seg_edge; ++i)
+        {
+            const float t = (float)i / (float)seg_edge;
+            // Smooth C^2 corner-proximity weight: 1.0 at ends (t=0,1), 0.0 at center (t=0.5)
+            const float d_mid = ImFabs(t - 0.5f) * 2.0f; // 0 at mid, 1 at ends
+            const float cw = d_mid * d_mid * (3.0f - 2.0f * d_mid);
+            push_pt(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, cw);
+        }
+    };
+
+    const float pi = IM_PI;
+    // Clockwise: TL arc -> Top -> TR arc -> Right -> BR arc -> Bottom -> BL arc -> Left
+    emit_arc(p_min.x + r_tl, p_min.y + r_tl, r_tl, pi, 1.5f * pi);
+    emit_edge(ImVec2(p_min.x + r_tl, p_min.y), ImVec2(p_max.x - r_tr, p_min.y));
+    emit_arc(p_max.x - r_tr, p_min.y + r_tr, r_tr, 1.5f * pi, 2.0f * pi);
+    emit_edge(ImVec2(p_max.x, p_min.y + r_tr), ImVec2(p_max.x, p_max.y - r_br));
+    emit_arc(p_max.x - r_br, p_max.y - r_br, r_br, 0.0f, 0.5f * pi);
+    emit_edge(ImVec2(p_max.x - r_br, p_max.y), ImVec2(p_min.x + r_bl, p_max.y));
+    emit_arc(p_min.x + r_bl, p_max.y - r_bl, r_bl, 0.5f * pi, pi);
+    emit_edge(ImVec2(p_min.x, p_max.y - r_bl), ImVec2(p_min.x, p_min.y + r_tl));
+}
+
+// Per-vertex colored AA polyline with clean non-overlapping miter joins (zero joint knots under alpha!)
+void ImDrawList::AddPolylineGeodesic(const ImVec2* points, const ImU32* cols, int num_points, float thickness, ImDrawFlags flags)
+{
+    if (!points || !cols || num_points < 2 || thickness <= 0.0f)
+        return;
+
+    const bool closed = (flags & ImDrawFlags_Closed) != 0;
+    const int seg_count = closed ? num_points : (num_points - 1);
+    if (seg_count <= 0)
+        return;
+
+    // Sub-1px thickness attenuation
+    float alpha_scale = 1.0f;
+    float eff_thick = thickness;
+    if (eff_thick < _FringeScale)
+    {
+        alpha_scale = eff_thick * _InvFringeScale;
+        if (alpha_scale < (1.0f / 255.0f))
+            return;
+        eff_thick = _FringeScale;
+    }
+
+    const bool aa = ((flags | Flags) & ImDrawFlags_AALines) != 0;
+    const float aa_size = aa ? _FringeScale : 0.0f;
+    const float half_inner = ImMax(0.0f, (eff_thick - aa_size) * 0.5f);
+    const float half_outer = half_inner + aa_size;
+    const ImVec2 uv = _Data->TexUvWhitePixel;
+
+    // Segment unit normals (clockwise outward = (dy, -dx))
+    ImVector<ImVec2> seg_n;
+    seg_n.resize(seg_count);
+    for (int i = 0; i < seg_count; ++i)
+    {
+        const ImVec2& a = points[i];
+        const ImVec2& b = points[(i + 1) % num_points];
+        float dx = b.x - a.x;
+        float dy = b.y - a.y;
+        const float d2 = dx * dx + dy * dy;
+        const float inv_l = (d2 > 1e-10f) ? ImRsqrtPrecise(d2) : 0.0f;
+        seg_n[i] = ImVec2(dy * inv_l, -dx * inv_l);
+    }
+
+    // Per-vertex miter normals (clamped for sharp corners)
+    ImVector<ImVec2> v_n;
+    v_n.resize(num_points);
+    for (int i = 0; i < num_points; ++i)
+    {
+        if (!closed && i == 0)
+        {
+            v_n[i] = seg_n[0];
+        }
+        else if (!closed && i == num_points - 1)
+        {
+            v_n[i] = seg_n[seg_count - 1];
+        }
+        else
+        {
+            const ImVec2& n0 = seg_n[(i + seg_count - 1) % seg_count];
+            const ImVec2& n1 = seg_n[i];
+            float nx = 0.5f * (n0.x + n1.x);
+            float ny = 0.5f * (n0.y + n1.y);
+            float len2 = nx * nx + ny * ny;
+            if (len2 > 1e-6f)
+            {
+                float inv_l2 = 1.0f / len2;
+                if (inv_l2 > 6.0f) inv_l2 = 6.0f; // Miter clamp
+                v_n[i] = ImVec2(nx * inv_l2, ny * inv_l2);
+            }
+            else
+            {
+                v_n[i] = n1;
+            }
+        }
+    }
+
+    if (aa)
+    {
+        // 4 vertices per point: outer_aa(0), outer_core(1), inner_core(2), inner_aa(3)
+        const int vtx_count = num_points * 4;
+        const int idx_count = seg_count * 18; // 3 quads * 6 indices per segment
+        PrimReserve(idx_count, vtx_count);
+        const ImDrawIdx base = (ImDrawIdx)_VtxCurrentIdx;
+        for (int i = 0; i < num_points; ++i)
+        {
+            const ImU32 c = (alpha_scale < 0.999f) ? RhidenScaleAlphaU32(cols[i], alpha_scale) : cols[i];
+            const ImU32 c_tr = c & ~IM_COL32_A_MASK;
+            const ImVec2& p = points[i];
+            const ImVec2& n = v_n[i];
+            IM_APPEND_VTX(p.x + n.x * half_outer, p.y + n.y * half_outer, uv, c_tr);
+            IM_APPEND_VTX(p.x + n.x * half_inner, p.y + n.y * half_inner, uv, c);
+            IM_APPEND_VTX(p.x - n.x * half_inner, p.y - n.y * half_inner, uv, c);
+            IM_APPEND_VTX(p.x - n.x * half_outer, p.y - n.y * half_outer, uv, c_tr);
+        }
+        for (int i = 0; i < seg_count; ++i)
+        {
+            const ImDrawIdx i0 = (ImDrawIdx)(base + i * 4);
+            const ImDrawIdx i1 = (ImDrawIdx)(base + ((i + 1) % num_points) * 4);
+            // Outer AA strip
+            IM_APPEND_TRI(i0 + 0, i1 + 0, i1 + 1); IM_APPEND_TRI(i0 + 0, i1 + 1, i0 + 1);
+            // Core solid strip
+            IM_APPEND_TRI(i0 + 1, i1 + 1, i1 + 2); IM_APPEND_TRI(i0 + 1, i1 + 2, i0 + 2);
+            // Inner AA strip
+            IM_APPEND_TRI(i0 + 2, i1 + 2, i1 + 3); IM_APPEND_TRI(i0 + 2, i1 + 3, i0 + 3);
+        }
+    }
+    else
+    {
+        const float hw = eff_thick * 0.5f;
+        PrimReserve(seg_count * 6, num_points * 2);
+        const ImDrawIdx base = (ImDrawIdx)_VtxCurrentIdx;
+        for (int i = 0; i < num_points; ++i)
+        {
+            const ImU32 c = (alpha_scale < 0.999f) ? RhidenScaleAlphaU32(cols[i], alpha_scale) : cols[i];
+            const ImVec2& p = points[i];
+            const ImVec2& n = v_n[i];
+            IM_APPEND_VTX(p.x + n.x * hw, p.y + n.y * hw, uv, c);
+            IM_APPEND_VTX(p.x - n.x * hw, p.y - n.y * hw, uv, c);
+        }
+        for (int i = 0; i < seg_count; ++i)
+        {
+            const ImDrawIdx i0 = (ImDrawIdx)(base + i * 2);
+            const ImDrawIdx i1 = (ImDrawIdx)(base + ((i + 1) % num_points) * 2);
+            IM_APPEND_TRI(i0 + 0, i1 + 0, i1 + 1); IM_APPEND_TRI(i0 + 0, i1 + 1, i0 + 1);
+        }
+    }
+}
+
+void ImDrawList::AddPolylineGeodesic(const ImVec2* points, int num_points, ImU32 col_start, ImU32 col_end, float thickness, ImDrawFlags flags)
+{
+    if (!points || num_points < 2)
+        return;
+    if (((col_start | col_end) & IM_COL32_A_MASK) == 0)
+        return;
+    ImVector<float> dists;
+    dists.resize(num_points);
+    dists[0] = 0.0f;
+    for (int i = 1; i < num_points; ++i)
+    {
+        const float dx = points[i].x - points[i - 1].x;
+        const float dy = points[i].y - points[i - 1].y;
+        dists[i] = dists[i - 1] + ImSqrt(dx * dx + dy * dy);
+    }
+    const float total = (dists[num_points - 1] > 1e-6f) ? dists[num_points - 1] : 1.0f;
+    const ImVec4 c0 = ImGui::ColorConvertU32ToFloat4(col_start);
+    const ImVec4 c1 = ImGui::ColorConvertU32ToFloat4(col_end);
+    ImVector<ImU32> cols;
+    cols.resize(num_points);
+    for (int i = 0; i < num_points; ++i)
+    {
+        const float t = dists[i] / total;
+        cols[i] = ImGui::ColorConvertFloat4ToU32(ImGui::ColorRhidenGeodesicLerp(c0, c1, t));
+    }
+    AddPolylineGeodesic(points, cols.Data, num_points, thickness, flags);
+}
+
+void ImDrawList::AddLineGeodesic(const ImVec2& p1, const ImVec2& p2, ImU32 col1, ImU32 col2, float thickness, int segments, ImDrawFlags flags)
+{
+    if (((col1 | col2) & IM_COL32_A_MASK) == 0 || thickness <= 0.0f)
+        return;
+    void* sdf_ctx = NULL;
+    ImDrawCallback sdf_cb = ImGui::GetRhidenSdfCallback(&sdf_ctx);
+    if (sdf_cb != NULL)
+    {
+        ImGuiRhidenSdfRequest req = {};
+        req.Mode        = 0;
+        req.P0          = p1;
+        req.P1          = p2;
+        req.Thickness   = thickness;
+        req.SurroundSr  = ImGui::GetRhidenSurround();
+        req.Col0        = ImGui::ColorConvertU32ToFloat4(col1);
+        req.Col1        = ImGui::ColorConvertU32ToFloat4(col2);
+        req.UserContext = sdf_ctx;
+        AddCallback(sdf_cb, &req, sizeof(req));
+        AddCallback(ImDrawCallback_ResetRenderState, NULL);
+        return;
+    }
+    if (col1 == col2)
+    {
+        AddLine(p1, p2, col1, thickness, flags);
+        return;
+    }
+    const ImVec4 c1 = ImGui::ColorConvertU32ToFloat4(col1);
+    const ImVec4 c2 = ImGui::ColorConvertU32ToFloat4(col2);
+    if (segments <= 0)
+    {
+        const float jnd = ImGui::ColorRhidenDistance(c1, c2);
+        segments = ImClamp((int)ImCeil(jnd / 3.0f), 2, 32);
+    }
+    segments = ImClamp(segments, 1, 64);
+    ImVec2 pts[65];
+    ImU32  cols[65];
+    for (int i = 0; i <= segments; ++i)
+    {
+        const float t = (float)i / (float)segments;
+        pts[i]  = ImVec2(p1.x + (p2.x - p1.x) * t, p1.y + (p2.y - p1.y) * t);
+        cols[i] = ImGui::ColorConvertFloat4ToU32(ImGui::ColorRhidenGeodesicLerp(c1, c2, t));
+    }
+    AddPolylineGeodesic(pts, cols, segments + 1, thickness, flags & ~ImDrawFlags_Closed);
+}
+
+void ImDrawList::AddRectGeodesicMultiColor(const ImVec2& p_min, const ImVec2& p_max, ImU32 col_tl, ImU32 col_tr, ImU32 col_br, ImU32 col_bl, float rounding, float thickness, ImDrawFlags flags, int side_segments)
+{
+    if (((col_tl | col_tr | col_br | col_bl) & IM_COL32_A_MASK) == 0 || thickness <= 0.0f)
+        return;
+    ImVector<ImVec2> pts, uvs;
+    ImVector<float> cw;
+    RhidenBuildRoundedRectPerimeter(p_min, p_max, rounding, flags, side_segments, pts, uvs, cw);
+    if (pts.Size < 3)
+        return;
+    const ImVec4 ctl = ImGui::ColorConvertU32ToFloat4(col_tl);
+    const ImVec4 ctr = ImGui::ColorConvertU32ToFloat4(col_tr);
+    const ImVec4 cbr = ImGui::ColorConvertU32ToFloat4(col_br);
+    const ImVec4 cbl = ImGui::ColorConvertU32ToFloat4(col_bl);
+    const bool pure_vertical = (col_tl == col_tr && col_bl == col_br);
+    ImVector<ImU32> cols;
+    cols.resize(pts.Size);
+    for (int i = 0; i < pts.Size; ++i)
+    {
+        if (pure_vertical)
+        {
+            cols[i] = ImGui::ColorConvertFloat4ToU32(ImGui::ColorRhidenGeodesicLerp(ctl, cbl, uvs[i].y));
+        }
+        else
+        {
+            const ImVec4 c_top = ImGui::ColorRhidenGeodesicLerp(ctl, ctr, uvs[i].x);
+            const ImVec4 c_bot = ImGui::ColorRhidenGeodesicLerp(cbl, cbr, uvs[i].x);
+            cols[i] = ImGui::ColorConvertFloat4ToU32(ImGui::ColorRhidenGeodesicLerp(c_top, c_bot, uvs[i].y));
+        }
+    }
+    AddPolylineGeodesic(pts.Data, cols.Data, pts.Size, thickness, flags | ImDrawFlags_Closed);
+}
+
+void ImDrawList::AddRectGeodesic(const ImVec2& p_min, const ImVec2& p_max, ImU32 col_top, ImU32 col_bottom, float rounding, float thickness, ImDrawFlags flags, int side_segments)
+{
+    AddRectGeodesicMultiColor(p_min, p_max, col_top, col_top, col_bottom, col_bottom, rounding, thickness, flags, side_segments);
+}
+
+void ImDrawList::AddRectFilledRhidenRamp(const ImVec2& p_min, const ImVec2& p_max, const ImGuiRhidenRamp& ramp, bool vertical, float t_min, float t_max, float rounding, ImDrawFlags flags, int subdivisions, float alpha_mul)
+{
+    const float w = p_max.x - p_min.x;
+    const float h = p_max.y - p_min.y;
+    if (w <= 0.0f || h <= 0.0f || ramp.Count <= 0 || alpha_mul <= (1.0f / 255.0f))
+        return;
+
+    if ((flags & ImDrawFlags_RoundMask_) == 0)
+        flags |= ImDrawFlags_RoundAll;
+    float r = ((flags & ImDrawFlags_RoundMask_) == ImDrawFlags_RoundNone) ? 0.0f : ImMax(0.0f, rounding);
+    r = ImMin(r, 0.5f * ImMin(w, h));
+    const float r_tl = (flags & ImDrawFlags_RoundTopLeft)     ? r : 0.0f;
+    const float r_tr = (flags & ImDrawFlags_RoundTopRight)    ? r : 0.0f;
+    const float r_br = (flags & ImDrawFlags_RoundBottomRight) ? r : 0.0f;
+    const float r_bl = (flags & ImDrawFlags_RoundBottomLeft)  ? r : 0.0f;
+
+    const int n_body = ImClamp(subdivisions, 2, 128);
+    const int n_cap  = (r > 0.5f) ? 14 : 0;
+    const float aa = ((flags | Flags) & ImDrawFlags_AAFill) ? (_FringeScale * 0.75f) : 0.0f;
+    const ImVec2 uv = _Data->TexUvWhitePixel;
+
+    // Build monotonically sorted slice coordinates along the ramp axis
+    ImVector<float> coords;
+    const float c_lo = vertical ? p_min.y : p_min.x;
+    const float c_hi = vertical ? p_max.y : p_max.x;
+    const float r_start = vertical ? ImMax(r_tl, r_tr) : ImMax(r_tl, r_bl);
+    const float r_end   = vertical ? ImMax(r_bl, r_br) : ImMax(r_tr, r_br);
+    const float body_lo = c_lo + r_start;
+    const float body_hi = c_hi - r_end;
+
+    auto push_coord = [&](float val)
+    {
+        if (coords.Size == 0 || val > coords.back() + 1e-4f)
+            coords.push_back(val);
+    };
+    if (r_start > 0.5f && n_cap > 0)
+    {
+        for (int i = 0; i <= n_cap; ++i)
+        {
+            const float a = (float)i / (float)n_cap * (0.5f * IM_PI);
+            push_coord(c_lo + r_start * (1.0f - ImCos(a)));
+        }
+    }
+    else
+    {
+        push_coord(c_lo);
+    }
+    if (body_hi > body_lo + 1e-3f)
+    {
+        for (int i = 1; i < n_body; ++i)
+            push_coord(body_lo + (body_hi - body_lo) * ((float)i / (float)n_body));
+    }
+    if (r_end > 0.5f && n_cap > 0)
+    {
+        for (int i = 0; i <= n_cap; ++i)
+        {
+            const float a = (float)i / (float)n_cap * (0.5f * IM_PI);
+            push_coord(c_hi - r_end * (1.0f - ImSin(a)));
+        }
+    }
+    else
+    {
+        push_coord(c_hi);
+    }
+    if (coords.Size < 2)
+        return;
+
+    const int n_sl = coords.Size;
+    const float span = ImMax(c_hi - c_lo, 1e-6f);
+    if (aa > 0.0f)
+    {
+        // 4 vertices per slice: left_aa, left_core, right_core, right_aa
+        PrimReserve((n_sl - 1) * 18, n_sl * 4);
+        const ImDrawIdx base = (ImDrawIdx)_VtxCurrentIdx;
+        for (int i = 0; i < n_sl; ++i)
+        {
+            const float pos = coords[i];
+            const float u = ImClamp((pos - c_lo) / span, 0.0f, 1.0f);
+            const float t_val = t_min + (t_max - t_min) * u;
+            const ImU32 col = ramp.Sample(t_val, alpha_mul);
+            const ImU32 ctr = col & ~IM_COL32_A_MASK;
+            if (vertical)
+            {
+                float x0, x1;
+                RhidenRoundedRectChordX(p_min, p_max, r_tl, r_tr, r_br, r_bl, pos, x0, x1);
+                const float half_w = 0.5f * (x1 - x0);
+                const float inset = ImMin(aa * 0.5f, half_w);
+                IM_APPEND_VTX(x0 - aa * 0.5f, pos, uv, ctr);
+                IM_APPEND_VTX(x0 + inset,     pos, uv, col);
+                IM_APPEND_VTX(x1 - inset,     pos, uv, col);
+                IM_APPEND_VTX(x1 + aa * 0.5f, pos, uv, ctr);
+            }
+            else
+            {
+                // Transpose coordinates for horizontal ramp
+                float y0, y1;
+                RhidenRoundedRectChordX(ImVec2(p_min.y, p_min.x), ImVec2(p_max.y, p_max.x), r_tl, r_bl, r_br, r_tr, pos, y0, y1);
+                const float half_h = 0.5f * (y1 - y0);
+                const float inset = ImMin(aa * 0.5f, half_h);
+                IM_APPEND_VTX(pos, y0 - aa * 0.5f, uv, ctr);
+                IM_APPEND_VTX(pos, y0 + inset,     uv, col);
+                IM_APPEND_VTX(pos, y1 - inset,     uv, col);
+                IM_APPEND_VTX(pos, y1 + aa * 0.5f, uv, ctr);
+            }
+        }
+        for (int i = 0; i < n_sl - 1; ++i)
+        {
+            const ImDrawIdx a0 = (ImDrawIdx)(base + i * 4);
+            const ImDrawIdx a1 = (ImDrawIdx)(base + (i + 1) * 4);
+            IM_APPEND_TRI(a0 + 0, a0 + 1, a1 + 1); IM_APPEND_TRI(a0 + 0, a1 + 1, a1 + 0);
+            IM_APPEND_TRI(a0 + 1, a0 + 2, a1 + 2); IM_APPEND_TRI(a0 + 1, a1 + 2, a1 + 1);
+            IM_APPEND_TRI(a0 + 2, a0 + 3, a1 + 3); IM_APPEND_TRI(a0 + 2, a1 + 3, a1 + 2);
+        }
+    }
+    else
+    {
+        PrimReserve((n_sl - 1) * 6, n_sl * 2);
+        const ImDrawIdx base = (ImDrawIdx)_VtxCurrentIdx;
+        for (int i = 0; i < n_sl; ++i)
+        {
+            const float pos = coords[i];
+            const float u = ImClamp((pos - c_lo) / span, 0.0f, 1.0f);
+            const ImU32 col = ramp.Sample(t_min + (t_max - t_min) * u, alpha_mul);
+            if (vertical)
+            {
+                float x0, x1;
+                RhidenRoundedRectChordX(p_min, p_max, r_tl, r_tr, r_br, r_bl, pos, x0, x1);
+                IM_APPEND_VTX(x0, pos, uv, col);
+                IM_APPEND_VTX(x1, pos, uv, col);
+            }
+            else
+            {
+                float y0, y1;
+                RhidenRoundedRectChordX(ImVec2(p_min.y, p_min.x), ImVec2(p_max.y, p_max.x), r_tl, r_bl, r_br, r_tr, pos, y0, y1);
+                IM_APPEND_VTX(pos, y0, uv, col);
+                IM_APPEND_VTX(pos, y1, uv, col);
+            }
+        }
+        for (int i = 0; i < n_sl - 1; ++i)
+        {
+            const ImDrawIdx a0 = (ImDrawIdx)(base + i * 2);
+            const ImDrawIdx a1 = (ImDrawIdx)(base + (i + 1) * 2);
+            IM_APPEND_TRI(a0 + 0, a0 + 1, a1 + 1); IM_APPEND_TRI(a0 + 0, a1 + 1, a1 + 0);
+        }
+    }
+}
+
+void ImDrawList::AddRectFilledGeodesic(const ImVec2& p_min, const ImVec2& p_max, ImU32 col_tl, ImU32 col_tr, ImU32 col_br, ImU32 col_bl, float rounding, ImDrawFlags flags, int subdivisions)
+{
+    const float w = p_max.x - p_min.x;
+    const float h = p_max.y - p_min.y;
+    if (w <= 0.0f || h <= 0.0f || ((col_tl | col_tr | col_br | col_bl) & IM_COL32_A_MASK) == 0)
+        return;
+    if (col_tl == col_tr && col_tr == col_br && col_br == col_bl)
+    {
+        AddRectFilled(p_min, p_max, col_tl, rounding, flags);
+        return;
+    }
+    const ImVec4 ctl = ImGui::ColorConvertU32ToFloat4(col_tl);
+    const ImVec4 ctr = ImGui::ColorConvertU32ToFloat4(col_tr);
+    const ImVec4 cbr = ImGui::ColorConvertU32ToFloat4(col_br);
+    const ImVec4 cbl = ImGui::ColorConvertU32ToFloat4(col_bl);
+    const int n_sub = ImClamp(subdivisions, 2, 48);
+
+    // Fast 1-D vertical / horizontal geodesic ramp path (with exact rounded caps + AA!)
+    if (col_tl == col_tr && col_bl == col_br)
+    {
+        ImGuiRhidenRamp tmp;
+        tmp.Count = ImClamp(n_sub + 1, 2, ImGuiRhidenRamp::kMaxStops);
+        for (int i = 0; i < tmp.Count; ++i)
+        {
+            tmp.ColorsF[i] = ImGui::ColorRhidenGeodesicLerp(ctl, cbl, (float)i / (float)(tmp.Count - 1));
+            tmp.Colors[i]  = ImGui::ColorConvertFloat4ToU32(tmp.ColorsF[i]);
+        }
+        AddRectFilledRhidenRamp(p_min, p_max, tmp, true, 0.0f, 1.0f, rounding, flags, n_sub, 1.0f);
+        return;
+    }
+    if (col_tl == col_bl && col_tr == col_br)
+    {
+        ImGuiRhidenRamp tmp;
+        tmp.Count = ImClamp(n_sub + 1, 2, ImGuiRhidenRamp::kMaxStops);
+        for (int i = 0; i < tmp.Count; ++i)
+        {
+            tmp.ColorsF[i] = ImGui::ColorRhidenGeodesicLerp(ctl, ctr, (float)i / (float)(tmp.Count - 1));
+            tmp.Colors[i]  = ImGui::ColorConvertFloat4ToU32(tmp.ColorsF[i]);
+        }
+        AddRectFilledRhidenRamp(p_min, p_max, tmp, false, 0.0f, 1.0f, rounding, flags, n_sub, 1.0f);
+        return;
+    }
+
+    // General 4-corner 2-D Rhiden Fermi bilinear mesh inside rounded rect
+    if ((flags & ImDrawFlags_RoundMask_) == 0)
+        flags |= ImDrawFlags_RoundAll;
+    float r = ((flags & ImDrawFlags_RoundMask_) == ImDrawFlags_RoundNone) ? 0.0f : ImMax(0.0f, rounding);
+    r = ImMin(r, 0.5f * ImMin(w, h));
+    const float r_tl = (flags & ImDrawFlags_RoundTopLeft)     ? r : 0.0f;
+    const float r_tr = (flags & ImDrawFlags_RoundTopRight)    ? r : 0.0f;
+    const float r_br = (flags & ImDrawFlags_RoundBottomRight) ? r : 0.0f;
+    const float r_bl = (flags & ImDrawFlags_RoundBottomLeft)  ? r : 0.0f;
+
+    const int nx = ImClamp(n_sub, 2, 32);
+    const int ny = ImClamp(n_sub, 2, 32);
+    const ImVec2 uv = _Data->TexUvWhitePixel;
+    PrimReserve(nx * ny * 6, (nx + 1) * (ny + 1));
+    const ImDrawIdx base = (ImDrawIdx)_VtxCurrentIdx;
+    for (int iy = 0; iy <= ny; ++iy)
+    {
+        const float fy = (float)iy / (float)ny;
+        const float y = p_min.y + h * fy;
+        float x0, x1;
+        RhidenRoundedRectChordX(p_min, p_max, r_tl, r_tr, r_br, r_bl, y, x0, x1);
+        const ImVec4 c_left  = ImGui::ColorRhidenGeodesicLerp(ctl, cbl, fy);
+        const ImVec4 c_right = ImGui::ColorRhidenGeodesicLerp(ctr, cbr, fy);
+        for (int ix = 0; ix <= nx; ++ix)
+        {
+            const float fx = (float)ix / (float)nx;
+            const float x = x0 + (x1 - x0) * fx;
+            const float u_glob = ImClamp((x - p_min.x) / w, 0.0f, 1.0f);
+            const ImU32 col = ImGui::ColorConvertFloat4ToU32(ImGui::ColorRhidenGeodesicLerp(c_left, c_right, u_glob));
+            IM_APPEND_VTX(x, y, uv, col);
+        }
+    }
+    for (int iy = 0; iy < ny; ++iy)
+    {
+        for (int ix = 0; ix < nx; ++ix)
+        {
+            const ImDrawIdx i00 = (ImDrawIdx)(base + iy * (nx + 1) + ix);
+            const ImDrawIdx i10 = (ImDrawIdx)(i00 + 1);
+            const ImDrawIdx i01 = (ImDrawIdx)(i00 + (nx + 1));
+            const ImDrawIdx i11 = (ImDrawIdx)(i01 + 1);
+            IM_APPEND_TRI(i00, i10, i11);
+            IM_APPEND_TRI(i00, i11, i01);
+        }
+    }
+}
+
+// Perceptual Pleasantness tapered rounded glass rim:
+//   Pass 1: soft multi-ring outer Rhiden optical bloom (zero dark ink halo)
+//   Pass 2: crisp vertical Rhiden geodesic core stroke tapered smoothly along mid-sides
+//   Pass 3: subtle BK7 directional top-left specular glint
+void ImDrawList::AddRectGlassRimRhiden(const ImVec2& p_min, const ImVec2& p_max, ImU32 col_top, ImU32 col_bottom, float rounding, float thickness, float glow_strength, float side_taper, float corner_glint, ImDrawFlags flags)
+{
+    if (((col_top | col_bottom) & IM_COL32_A_MASK) == 0 || thickness <= 0.0f)
+        return;
+    void* sdf_ctx = NULL;
+    ImDrawCallback sdf_cb = ImGui::GetRhidenSdfCallback(&sdf_ctx);
+    if (sdf_cb != NULL)
+    {
+        ImGuiRhidenSdfRequest req = {};
+        req.Mode         = 1;
+        req.P0           = p_min;
+        req.P1           = p_max;
+        req.Rounding     = rounding;
+        req.Thickness    = thickness;
+        req.GlowStrength = glow_strength;
+        req.SideTaper    = side_taper;
+        req.CornerGlint  = corner_glint;
+        req.SurroundSr   = ImGui::GetRhidenSurround();
+        req.Col0         = ImGui::ColorConvertU32ToFloat4(col_top);
+        req.Col1         = ImGui::ColorConvertU32ToFloat4(col_bottom);
+        req.UserContext  = sdf_ctx;
+        AddCallback(sdf_cb, &req, sizeof(req));
+        AddCallback(ImDrawCallback_ResetRenderState, NULL);
+        return;
+    }
+    ImVector<ImVec2> pts, uvs;
+    ImVector<float> cw;
+    RhidenBuildRoundedRectPerimeter(p_min, p_max, rounding, flags, 14, pts, uvs, cw);
+    if (pts.Size < 3)
+        return;
+
+    const ImVec4 c_top = ImGui::ColorConvertU32ToFloat4(col_top);
+    const ImVec4 c_bot = ImGui::ColorConvertU32ToFloat4(col_bottom);
+    const float taper_min = ImClamp(side_taper, 0.05f, 1.0f);
+
+    ImVector<ImVec4> base_cols;
+    ImVector<float>  taper_w;
+    ImVector<ImU32>  ring_cols;
+    base_cols.resize(pts.Size);
+    taper_w.resize(pts.Size);
+    ring_cols.resize(pts.Size);
+    for (int i = 0; i < pts.Size; ++i)
+    {
+        base_cols[i] = ImGui::ColorRhidenGeodesicLerp(c_top, c_bot, uvs[i].y);
+        taper_w[i]   = taper_min + (1.0f - taper_min) * cw[i];
+    }
+
+    // Pass 1: Soft concentric Gaussian outer optical bloom
+    if (glow_strength > 1e-3f)
+    {
+        const float g_thick[3] = { thickness * 5.2f, thickness * 3.0f, thickness * 1.8f };
+        const float g_alpha[3] = { 0.10f * glow_strength, 0.18f * glow_strength, 0.28f * glow_strength };
+        for (int pass = 0; pass < 3; ++pass)
+        {
+            for (int i = 0; i < pts.Size; ++i)
+            {
+                ImVec4 c = base_cols[i];
+                c.w = ImClamp(c.w * g_alpha[pass] * taper_w[i], 0.0f, 1.0f);
+                ring_cols[i] = ImGui::ColorConvertFloat4ToU32(c);
+            }
+            AddPolylineGeodesic(pts.Data, ring_cols.Data, pts.Size, g_thick[pass], flags | ImDrawFlags_Closed);
+        }
+    }
+
+    // Pass 2: Tapered crisp vertical Rhiden geodesic core rim
+    for (int i = 0; i < pts.Size; ++i)
+    {
+        ImVec4 c = base_cols[i];
+        c.w = ImClamp(c.w * (0.35f + 0.65f * taper_w[i]), 0.0f, 1.0f);
+        ring_cols[i] = ImGui::ColorConvertFloat4ToU32(c);
+    }
+    AddPolylineGeodesic(pts.Data, ring_cols.Data, pts.Size, thickness, flags | ImDrawFlags_Closed);
+
+    // Pass 3: Subtle BK7 directional top-left specular bevel highlight
+    if (corner_glint > 1e-3f)
+    {
+        const ImVec4 c_ice(0.96f, 0.99f, 1.0f, 1.0f);
+        for (int i = 0; i < pts.Size; ++i)
+        {
+            // Directional weight peaking smoothly toward top-left corner (u=0, v=0)
+            const float tl_prox = ImClamp(1.0f - 0.85f * (uvs[i].x + uvs[i].y), 0.0f, 1.0f);
+            const float spec = tl_prox * tl_prox * corner_glint;
+            ImVec4 c = ImGui::ColorRhidenGeodesicLerp(base_cols[i], c_ice, 0.72f);
+            c.w = ImClamp(base_cols[i].w * spec, 0.0f, 1.0f);
+            ring_cols[i] = ImGui::ColorConvertFloat4ToU32(c);
+        }
+        AddPolylineGeodesic(pts.Data, ring_cols.Data, pts.Size, ImMax(1.0f, thickness * 0.72f), flags | ImDrawFlags_Closed);
+    }
+}
+
+// Frosted / optical glass HUD capsule (triggers registered Rhiden Blur v2 GPU callback if set, else clean pure-ImDrawList fallback)
+void ImDrawList::AddGlassCapsuleRhiden(const ImVec2& p_min, const ImVec2& p_max, float rounding, const ImGuiRhidenGlassStyle* style, ImDrawFlags flags)
+{
+    const float w = p_max.x - p_min.x;
+    const float h = p_max.y - p_min.y;
+    if (w <= 0.0f || h <= 0.0f)
+        return;
+    const ImGuiRhidenGlassStyle def_style;
+    const ImGuiRhidenGlassStyle& st = style ? *style : def_style;
+    const float r = (rounding <= 0.0f) ? (0.5f * ImMin(w, h)) : ImMin(rounding, 0.5f * ImMin(w, h));
+
+    void* user_ctx = NULL;
+    ImDrawCallback blur_cb = ImGui::GetRhidenBlurCallback(&user_ctx);
+    if (blur_cb != NULL && st.BlurSigma > 0.0f)
+    {
+        ImGuiRhidenBlurRequest req;
+        req.Min         = p_min;
+        req.Max         = p_max;
+        req.Rounding    = r;
+        req.BlurSigma   = st.BlurSigma;
+        req.Vitality    = st.Vitality;
+        req.GlassEdge   = st.GlassEdge;
+        req.TintAlpha   = st.TintAlpha;
+        req.SurroundSr  = ImGui::GetRhidenSurround();
+        req.TintColor   = st.TintColor;
+        req.UserContext = user_ctx;
+        AddCallback(blur_cb, &req, sizeof(req));
+        AddCallback(ImDrawCallback_ResetRenderState, NULL);
+    }
+    else
+    {
+        // Clean pure-ImDrawList frosted smoked glass fallback (vertical geodesic depth gradient)
+        const ImVec4 c_top(ImMin(st.TintColor.x + 0.06f, 1.0f), ImMin(st.TintColor.y + 0.07f, 1.0f), ImMin(st.TintColor.z + 0.09f, 1.0f), st.FillFallbackAlpha);
+        const ImVec4 c_bot(st.TintColor.x, st.TintColor.y, st.TintColor.z, ImMin(st.FillFallbackAlpha + 0.10f, 0.94f));
+        AddRectFilledGeodesic(p_min, p_max, ImGui::ColorConvertFloat4ToU32(c_top), ImGui::ColorConvertFloat4ToU32(c_top),
+                              ImGui::ColorConvertFloat4ToU32(c_bot), ImGui::ColorConvertFloat4ToU32(c_bot), r, flags, 8);
+    }
+
+    // Subtle convex BK7 glass rim + upper-left specular glint
+    if (st.RimAlpha > 1e-3f || st.SpecularAlpha > 1e-3f)
+    {
+        const ImVec4 rim_top(st.RimColor.x, st.RimColor.y, st.RimColor.z, st.RimAlpha);
+        const ImVec4 rim_bot(st.RimColor.x * 0.72f, st.RimColor.y * 0.76f, st.RimColor.z * 0.84f, st.RimAlpha * 0.45f);
+        AddRectGlassRimRhiden(p_min, p_max, ImGui::ColorConvertFloat4ToU32(rim_top), ImGui::ColorConvertFloat4ToU32(rim_bot),
+                              r, 1.0f, 0.0f, 0.55f, st.SpecularAlpha, flags);
+    }
+}
+
 void ImDrawList::AddText(ImFont* font, float font_size, const ImVec2& pos, ImU32 col, const char* text_begin, const char* text_end, float wrap_width, const ImVec4* cpu_fine_clip_rect)
 {
     if ((col & IM_COL32_A_MASK) == 0)

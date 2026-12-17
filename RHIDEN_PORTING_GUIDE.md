@@ -1,0 +1,250 @@
+# Rhiden Option 1 — Dear ImGui Integration & Porting Guide
+
+This document describes every Rhiden Option 1 color-science, geodesic drawing, frosted-glass blur, analytical SDF, and mesh-gradient addition in this Dear ImGui fork so you (or a coding agent) can port individual pieces or the full stack into external C++ / OpenGL / Vulkan / DX11 / DX12 / WebGPU projects cleanly.
+
+---
+
+## 1. File Map
+
+| File | Role |
+|---|---|
+| `imgui.h` | Public `ImGui::` Rhiden Option 1 APIs, `ImGuiRhidenParams`, `ImGuiRhidenRamp`, `ImGuiRhidenGlassStyle`, `ImGuiRhidenBlurRequest`, `ImGuiRhidenSdfRequest`, and 9 `ImDrawList::` geodesic/glass primitives. |
+| `imgui.cpp` | Option 1 Riemannian metric $g(S_r)$, BT.2100 ICtCp / Fermi / Gnomonic conversions, exact `FermiBoundaryAtlas` (`80×180`), in-gamut-preserving $C^2$ star-ray containment, O(1) Gnomonic-dome geodesic lerp, shortest-arc polar lerp, soft-weighted `(a + 0.08)` Gnomonic tint, chromatic-slice geodesic ramp solver + uniform 3-D JND arc-length LUT builder, and callback registries (`SetRhidenBlurCallback`, `SetRhidenSdfCallback`). |
+| `imgui_draw.cpp` | CPU fallback + GPU SDF callback dispatch for all 9 `ImDrawList` Rhiden primitives (`AddLineGeodesic`, `AddPolylineGeodesic` ×2, `AddRectGeodesic`, `AddRectGeodesicMultiColor`, `AddRectFilledGeodesic`, `AddRectFilledRhidenRamp`, `AddRectGlassRimRhiden`, `AddGlassCapsuleRhiden`). |
+| `examples/example_rhiden_hud/rhiden_hud_mockup.h` | Header-only drop-in Perceptual Pleasantness 2-D entity hitbox + Tab-HP glass overlay (`DrawRhidenEntityHudPleasantness`). Works on any backend with or without GPU blur/SDF callbacks. |
+| `examples/example_rhiden_hud/rhiden_sdf_primitives.glsl` | Standalone GLSL 450 (OpenGL 3.30 portable) vertex + fragment shader implementing Modes `0`–`3`, Gaussian `erf` pixel-footprint AA, 8-step Gnomonic geodesic lerp, linear premultiplied output, and zero-flat-drift IGN sub-LSB debanding. |
+| `examples/example_rhiden_hud/main_offscreen_verify.cpp` | Zero-dependency C++17 unit test suite + software rasterizer verifying all Option 1 invariants, primary-corner fixed points, `0.0000°` true hue drift, non-collapse lerp chroma, and ramp CV. |
+| `examples/example_rhiden_hud/rhiden_unified_poc.cpp` | 4-mode interactive Win32 + headless PNG PoC showing: (1) 4×4 mixed-twist Gnomonic mesh gradients, (2) geodesic `ImDrawList` primitives + CPU parity SDF callback, (3) 1×→4× cascading Rhiden Blur v2 with $C^\infty$ BK7 glass bevels, and (4) unified player+hitbox HUD. |
+
+---
+
+## 2. Core Mathematical Model & Critical Invariants
+
+### 2.1 Option 1 Surround-Conditioned Metric $g(S_r)$
+Target working space: **linear sRGB / BT.709 at 203 nits** (`kFermiYPeak = 203.0`), **app-global viewing surround $S_r \in [0, 1]$** (default `S_r = 1.0f` for UI/surface viewing; `0.0f` for dark-room aperture mode).
+
+Parameters interpolate **geometrically** for strictly positive multiplicative scales and **linearly** for signed zero-crossing parameters:
+
+| Parameter | $S_r = 0$ (Dark) | $S_r = 1$ (UI/Surface) | Interpolation |
+|---|---|---|---|
+| $\alpha_C$ (`AlphaC`) | `0.0085` | `0.0438` | $p_0^{1-s} p_1^s$ |
+| $\alpha_H$ (`AlphaH`) | `0.0038` | `0.0215` | $p_0^{1-s} p_1^s$ |
+| $k_I$ (`KI`) | `1.000` | `0.371` | $p_0^{1-s} p_1^s$ |
+| $\beta$ (`Beta`) | `1.000` | `1.530` | $p_0^{1-s} p_1^s$ |
+| `shear` (`Shear`) | `0.000` | `0.279` | $(1-s)p_0 + s p_1$ |
+| $\gamma_I$ (`GammaI`) | `0.000` | `0.670` | $(1-s)p_0 + s p_1$ |
+
+Smooth $C^\infty$ Hunt chromatic-scaling warp:
+$$s(I) = \left(\frac{I^2 + 0.0025}{0.205}\right)^{\gamma_I / 2}$$
+
+BT.2100 front-end (`kSrgbToLms2100`, `kLmspToItp`, ST 2084 PQ `10000 nits`):
+- Unit ITP vector $u = (I, T_s, P_s)$ where $T_s = 0.5\,C_t$, $P_s = C_p$, $K_{\text{ITP}} = 720$.
+- Sheared opponent coordinates:
+  $$T' = 720(\beta T_s + \text{shear}\cdot P_s), \qquad P' = 720 P_s, \qquad s = \sqrt{T'^2 + P'^2}$$
+- Fermi polar coordinates:
+  $$\tau = 720\,k_I I, \qquad r = \frac{s(I)}{\alpha_C}\operatorname{asinh}(\alpha_C s), \qquad \theta = \operatorname{atan2}(P', T') \in [0, 2\pi)$$
+- Infinitesimal Riemannian arc-length element (exact subtraction-free Lagrange form in `RhidenQuadValGrad`):
+  $$ds^2 = (k_I\,dI_{\text{itp}})^2 + s(I)^2\left[\frac{(T'\,dT' + P'\,dP')^2}{s^2(1 + \alpha_C^2 s^2)} + \frac{(T'\,dP' - P'\,dT')^2}{s^2(1 + \alpha_H^2 s^2)}\right]$$
+
+### 2.2 Critical Pitfalls Already Solved (Do NOT Regress When Porting!)
+
+1. **Use Gnomonic $(a, T', P')$ — NEVER Cartesian Fermi $(r\cos\theta, r\sin\theta)$ or hyperboloid $\rho$ — for interpolation, mesh gradients, tint, and blur pooling:**
+   - For all saturated colors ($r > 16$ JND), Option 1 ($S_r = 1.0$) has **positive elliptic Gaussian curvature $K(r) > 0$**, asymptotically a hemisphere of radius $R_\infty = 1/\alpha_H$.
+   - Its **Gnomonic projection** (where great-circle geodesics are straight lines) is literally $(T', P') = (s\cos\theta, s\sin\theta)$.
+   - Straight chords or blur averages in Cartesian Fermi $(r\cos\theta, r\sin\theta)$ suffer **40%–65% $\sinh$-compression chroma collapse** into grey (and 84% loss on `Blue|White` blur).
+   - `ColorRhidenGeodesicLerp` interpolates linearly in unit ITP $u = (I, T_s, P_s)$ (identical to straight lines in $(I, T', P')$) and reparameterizes $\lambda \in [0, 1]$ via **8-step exact Rhiden JND arc length** — O(1) cost, `0.26–1.60 ΔE00` from the 90-iteration exact 2-D geodesic, zero $\sinh$ collapse, zero Hunt $I$-dip.
+2. **Use BT.2100 `a = pq_inv_nits(I) / 203.0` — NEVER Rec.709 `Y = 0.2126R + 0.7152G + 0.0722B` — as the blur/tint luminance channel:**
+   - Rec.709 $Y$ disagrees with BT.2100 $I$ by `-50%` on pure Blue and `-28%` on pure Red, causing compounding brightness darkening across stacked blur layers and breaking T0 flat-color identity.
+   - Always pack blur/tint inputs with `ImGui::ColorConvertLinearSRGBtoRhidenGnomonic(lin, a, tp, pp, sr)` and unpack with `ImGui::ColorConvertRhidenGnomonicToLinearSRGBContained(A, tp, pp, sr)`.
+3. **Contain directly in Fermi chart space — NEVER convert OOG Fermi → negative linear RGB → `LinearSrgbNitsToItpUnit`:**
+   - `LinearSrgbNitsToItpUnit` clamps negative LMS cones to `0`, corrupting both $\tau$ and $\theta$ before containment runs. Always call `ColorConvertFermitoLinearSRGBContained` or `ColorConvertRhidenGnomonicToLinearSRGBContained`.
+4. **Preserve exact in-gamut fixed points in `RhidenContainChart`:**
+   - A coarse `80×180` bilinear `r_max_fast` LUT sags at sharp sRGB cube vertices (clipping pure Blue `[0,0,1]` to `B ≈ 0.75`). `RhidenContainChart` checks `FermiContainsSrgbNits` first before shooting the boundary ray with strict `1e-6` nits tolerance, giving **both `0.0000` primary-corner error AND `0.0000°` true OOG hue drift**.
+5. **Solve chromatic-slice geodesics ($\gamma_I = 0$) before full 3-D JND arc-length reparameterization in `BuildRhidenGeodesicRamp`:**
+   - Including $\gamma_I = 0.67$ inside the path energy minimizer causes wide-hue ramps (`Blue→Yellow`, `Blue→Amber`) to dip lightness $I$ downward (`-3.8 L*`) to shortcut through dark Hunt space. Solving with `gamma_i = 0` keeps $I$ strictly monotonic while reparameterizing by the full $S_r$ metric preserves exact JND uniformity (`CV ≈ 0.44%`).
+6. **Canonical H–K brightness (`ColorRhidenHKBrightness`):**
+   - Uses `ct_pos = max(2.0 * u[1], 0.0)` and `c_hk = hypot(ct_pos, u[2])` (half-wave rectified $C_t = 2 T_s \ge 0$ capturing the 570 nm yellow notch).
+
+---
+
+## 3. Public API Reference
+
+### 3.1 Structs (`imgui.h`)
+
+```cpp
+struct ImGui::Fermi { float tau, r, theta; };
+struct ImGui::RGB   { float r, g, b; };
+
+struct ImGuiRhidenParams {
+    float AlphaC, AlphaH, KI, Beta, Shear, GammaI;
+};
+
+struct ImGuiRhidenRamp {
+    static constexpr int kMaxStops = 256;
+    ImU32   Colors[kMaxStops];
+    ImVec4  ColorsF[kMaxStops];   // float32 avoids 8-bit quantization CV inflation
+    int     Count;
+    float   TotalJnd;
+    ImU32   Sample(float t, float alpha_mul = 1.0f) const;
+    ImVec4  SampleFloat4(float t, float alpha_mul = 1.0f) const;
+};
+
+struct ImGuiRhidenGlassStyle {
+    float  BlurSigma         = 8.0f;  // Gaussian sigma in px
+    float  Vitality          = 0.35f; // Cauchy-Schwarz chroma preservation [0..1]
+    float  GlassEdge         = 0.65f; // C^inf convex BK7 rim refraction [0..1]
+    float  TintAlpha         = 0.16f; // Independent of GlassEdge [0..1]
+    float  RimAlpha          = 0.55f;
+    float  SpecularAlpha     = 0.42f;
+    float  FillFallbackAlpha = 0.62f; // Used when no blur callback is registered
+    ImVec4 TintColor         = ImVec4(0.07f, 0.09f, 0.14f, 1.0f);
+    ImVec4 RimColor          = ImVec4(0.95f, 0.98f, 1.00f, 1.0f);
+};
+
+struct ImGuiRhidenBlurRequest {
+    ImVec2 Min, Max;
+    float  Rounding, BlurSigma, Vitality, GlassEdge, TintAlpha, SurroundSr;
+    ImVec4 TintColor;
+    void*  UserContext;
+};
+
+struct ImGuiRhidenSdfRequest {
+    int    Mode;          // 0=LineGeodesic, 1=RectGlassRim, 2=CapsuleFill, 3=4CornerFill
+    ImVec2 P0, P1;
+    float  Rounding, Thickness, GlowStrength, SideTaper, CornerGlint, SurroundSr;
+    ImVec4 Col0, Col1, Col2, Col3;
+    void*  UserContext;
+};
+```
+
+### 3.2 `ImGui::` Color, Metric, Interpolation & Callback Functions (`imgui.h`)
+
+- **Surround & Metric**
+  - `void SetRhidenSurround(float sr)` / `float GetRhidenSurround()` — app-global $S_r \in [0, 1]$ (default `1.0f`).
+  - `ImGuiRhidenParams GetRhidenParams(float sr = -1.0f)` — `-1.0f` inherits global $S_r$.
+  - `float ColorRhidenDistance(const ImVec4& col_a, const ImVec4& col_b, float sr = -1.0f)` — 4-point midpoint Riemannian JND distance.
+  - `float ColorRhidenHKBrightness(const ImVec4& col, float k_hk = 0.25f)` — $B_{\text{HK}} = I + k_{\text{HK}} C_{\text{HK}}$.
+- **Chart Conversions & Direct Containment**
+  - `Fermi ColorConvertLinearSRGBtoFermi(RGB c)` / `RGB ColorConvertFermitoLinearSRGB(Fermi f)`
+  - `RGB ColorConvertFermitoLinearSRGBContained(Fermi f, float sr = -1.0f)` — direct Fermi-chart $C^2$ star-ray containment (`0.00%` OOG, `0.0000°` true hue drift, `0.0000` in-gamut fixed point).
+  - `void ColorConvertLinearSRGBtoRhidenGnomonic(RGB c, float& out_a, float& out_tp, float& out_pp, float sr = -1.0f)` — canonical blur/mesh/tint encoder (`a = pq_inv_nits(I)/203`, `T'`, `P'`).
+  - `RGB ColorConvertRhidenGnomonicToLinearSRGBContained(float a, float tp, float pp, float sr = -1.0f)` — canonical blur/mesh/tint decoder + direct Fermi containment.
+  - `RGB ColorRhidenContainLinear(RGB linear_srgb, float sr = -1.0f)` — convenience wrapper for already-linear sRGB inputs.
+- **Bijective Normalized Picker Cylinder**
+  - `void ColorConvertRGBtoFermi(float r, float g, float b, float& out_h, float& out_u, float& out_v)`
+  - `void ColorConvertFermitoRGB(float h, float u, float v, float& out_r, float& out_g, float& out_b)`
+  - `float ColorFermiRMax(float tau, float theta)`, `float ColorFermiTauMax()`, `float ColorFermiCuspV(float h)`, `float ColorFermiHueBarToH(float bar_y)`, `float ColorFermiHToHueBar(float h)`, `const ImVec4* ColorFermiHueBarTable(int* out_steps = NULL)`.
+- **Interpolation, Tint & Pre-Baked Ramps**
+  - `ImVec4 ColorRhidenGeodesicLerp(const ImVec4& col_a, const ImVec4& col_b, float t, float sr = -1.0f)` (and `ColorRhidenGeodesicLerpU32`) — O(1) Gnomonic-dome geodesic chord with 8-step Rhiden JND arc-length speed.
+  - `ImVec4 ColorRhidenPolarLerp(const ImVec4& col_a, const ImVec4& col_b, float t, float sr = -1.0f)` — shortest-arc constant-chroma polar interpolation in Gnomonic $(I, s, \theta)$ (for vivid complementary hue sweeps).
+  - `ImVec4 ColorRhidenGeodesicTint(const ImVec4& bg_srgb, const ImVec4& tint_srgb, float tint_alpha, float sr = -1.0f)` — soft-weighted `(a + 0.08)` Gnomonic linear-$s$ tint.
+  - `void BuildRhidenGeodesicRamp(ImGuiRhidenRamp* out_ramp, const ImVec4* anchor_colors, int anchor_count, int lut_count = 256, float sr = -1.0f)` — build once at startup / theme change; O(1) lookup per frame via `SampleFloat4(t)` / `Sample(t)`.
+  - `void BuildRhidenHealthRamp(ImGuiRhidenRamp* out_ramp, bool pleasantness_mode = true, float sr = -1.0f)` — `true`: Perceptual Pleasantness (`#FF4778 → #FFB057 → #38E8C6`), `false`: Physiological Ergonomic (`#F54242 → #F5A338 → #2AEAB4`).
+- **Backend Hooks**
+  - `void SetRhidenBlurCallback(ImDrawCallback callback, void* user_ctx = NULL)` / `GetRhidenBlurCallback`
+  - `void SetRhidenSdfCallback(ImDrawCallback callback, void* user_ctx = NULL)` / `GetRhidenSdfCallback`
+
+### 3.3 `ImDrawList::` Primitives (`imgui.h`, `imgui_draw.cpp`)
+
+| Method | Behavior & Optional GPU Dispatch |
+|---|---|
+| `AddLineGeodesic(p1, p2, col1, col2, thickness, segments, flags)` | Dispatches `ImGuiRhidenSdfRequest{Mode=0}` if SDF callback is registered; else emits subdivided Gnomonic geodesic polyline. |
+| `AddPolylineGeodesic(points, cols, num_points, thickness, flags)` | Continuous per-vertex-colored anti-aliased ribbon (no per-segment joint knots). |
+| `AddPolylineGeodesic(points, num_points, col_start, col_end, thickness, flags)` | Arc-length-parameterized Gnomonic geodesic gradient along arbitrary polyline. |
+| `AddRectGeodesic` / `AddRectGeodesicMultiColor` | Rounded rectangle outline sampled along Gnomonic geodesic chords. |
+| `AddRectFilledGeodesic` | Subdivided 1-D or 4-corner 2-D Gnomonic geodesic rounded rect fill. |
+| `AddRectFilledRhidenRamp` | Rounded capsule/rect filled from a pre-baked `ImGuiRhidenRamp` (supports cropped subranges `[t_min, t_max]` and vertical/horizontal axes with rounded caps + AA). |
+| `AddRectGlassRimRhiden` | Dispatches `ImGuiRhidenSdfRequest{Mode=1}` if SDF callback is registered; else emits 3-pass tapered optical bloom + vertical geodesic core + BK7 directional top-left glint. |
+| `AddGlassCapsuleRhiden` | Emits `ImGuiRhidenBlurRequest` via `AddCallback` (with copied userdata) if blur callback is registered, else draws smoked geodesic fallback fill, then draws convex glass rim + specular highlight. |
+
+---
+
+## 4. GPU Backend Integration Contracts
+
+### 4.1 Analytical SDF Hook (`SetRhidenSdfCallback` + `rhiden_sdf_primitives.glsl`)
+When `SetRhidenSdfCallback(MySdfCallback, ctx)` is set, `AddLineGeodesic` and `AddRectGlassRimRhiden` emit an `ImDrawCmd` whose `cmd->UserCallbackData` points to a copied `ImGuiRhidenSdfRequest` (valid until next `NewFrame()`).
+
+1. Compile `examples/example_rhiden_hud/rhiden_sdf_primitives.glsl` as vertex (`#define RHIDEN_SDF_VERT`) and fragment (`#define RHIDEN_SDF_FRAG`). For OpenGL 3.30, strip `binding = 0` and replace `gl_VertexIndex` with `gl_VertexID`.
+2. In your callback, copy `req` into `RhidenSdfUniforms` (`std140`, 16-byte aligned), set `u_viewport` to your framebuffer size, bind scissor from `cmd->ClipRect`, and issue `glDrawArrays(GL_TRIANGLES, 0, 6)` (6-vertex screen-space bounding quad, zero VBO needed).
+3. **Blend state (critical for zero dark sRGB fringe):**
+   - **Preferred (`u_linear_out = 1`):** enable `GL_FRAMEBUFFER_SRGB` and premultiplied blend `glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA)`.
+   - **Legacy sRGB framebuffer (`u_linear_out = 0`):** shader automatically applies zero-flat-drift IGN sub-LSB debanding (`±0.498 LSB`); use standard `glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA)`.
+4. Restore ImGui render state (or follow with `ImDrawCallback_ResetRenderState`, which `imgui_draw.cpp` emits automatically after the callback).
+
+### 4.2 Frosted Backdrop Blur Hook (`SetRhidenBlurCallback`)
+When `SetRhidenBlurCallback(MyBlurCallback, ctx)` is set, `AddGlassCapsuleRhiden` emits an `ImDrawCmd` with `ImGuiRhidenBlurRequest`:
+
+1. **Pack backdrop** into `RGBA16F` texture `Q = (a, w*T', w*P', w*(T'^2 + P'^2) * E_NORM)` where `a = pq_inv_nits(I) / 203.0` and `w = a + 0.08` (`E_NORM = 1/512` to stay inside FP16 range without overflow).
+2. **Separable Gaussian or 13-tap + cubic B-spline pyramid blur** on `Q` at `req->BlurSigma` (because blur $G$ is linear, $G*(a + 0.08) = A + 0.08$ with no extra channel!).
+3. **Optional $C^\infty$ convex BK7 bevel refraction** (`req->GlassEdge > 0`): inside the rim strip `t = clamp(-sdf / rim_w, 0, 0.999)`, displacement profile `gs = exp(1 - 1/(1 - t))` along inward SDF normal + directional Schlick Fresnel glint.
+4. **Resolve + Antipode-safe Vitality + Direct Containment + Tint:**
+   - `A = max(Q.x, 0)`, `inv_w = 1 / (A + 0.08)`, `tp = Q.y * inv_w`, `pp = Q.z * inv_w`
+   - `s2 = tp*tp + pp*pp`, `e2 = max(Q.w * inv_w / E_NORM, s2)`, `ev2 = 16.0`
+   - `gain = 1 + Vitality * (s2 / (s2 + ev2)) * (sqrt(e2 + ev2) / sqrt(s2 + ev2) - 1)`
+   - Decode `(A, tp * gain, pp * gain)` via direct Fermi $C^2$ star-ray containment → apply soft-weighted `(a + 0.08)` Gnomonic tint with `req->TintColor`, `req->TintAlpha` → apply IGN sub-LSB debanding on 8-bit output.
+
+---
+
+## 5. Agent Porting Recipes
+
+### Recipe A — Drop-In Port to Another Dear ImGui Fork (Core Only)
+1. Port the Rhiden block in `imgui.h` (`struct ImGuiRhiden*`, `ImGui::*Rhiden*` / `*Fermi*`, and the 9 `ImDrawList::*Geodesic*` / `*Rhiden*` declarations).
+2. Port the anonymous Rhiden namespace + public implementations from `imgui.cpp` (`RhidenParamsForSurround` through `BuildRhidenHealthRamp`, plus the `ColorPicker4` Fermi hooks if wanted).
+3. Port the `[SECTION] Rhiden Option 1 Perceptual Geodesic & Glass Primitives` section from `imgui_draw.cpp`.
+4. Copy `examples/example_rhiden_hud/main_offscreen_verify.cpp` and run the self-test binary to confirm all 11 invariants pass.
+
+### Recipe B — Standalone Port (No Dear ImGui, e.g. Custom Engine / Minecraft Mod)
+Extract only the self-contained C++ math namespace from `imgui.cpp` (lines ~2970–4250): zero Dear ImGui dependencies other than `ImVec4` (replace with `struct float4 { float x, y, z, w; }`), `ImClamp`/`ImMin`/`ImMax`, and `ImVector` (replace with `std::vector`). Keep `rhiden_sdf_primitives.glsl` as-is for GPU primitives and `PaintRhidenMeshGradient` / `EvalBicubic4x4` from `rhiden_unified_poc.cpp` for 4×4 mixed-twist Gnomonic mesh gradients.
+
+### Recipe C — HUD Usage Pattern (`rhiden_hud_mockup.h`)
+```cpp
+// Once at init (or whenever S_r changes):
+ImGui::SetRhidenSurround(1.0f);
+static ImGuiRhidenRamp s_hp_ramp;
+ImGui::BuildRhidenHealthRamp(&s_hp_ramp, /*pleasantness_mode=*/true);
+
+// Optional GPU hooks (omit for portable CPU fallback):
+ImGui::SetRhidenBlurCallback(MyGpuBlurCallback, &my_gpu_ctx);
+ImGui::SetRhidenSdfCallback(MyGpuSdfCallback, &my_gpu_ctx);
+
+// Each frame per entity (O(1) LUT sampling, zero heap allocs):
+DrawRhidenEntityHudPleasantness(
+    ImGui::GetBackgroundDrawList(),
+    box_min, box_max, hp, 20.0f, ghost_hp, s_hp_ramp);
+```
+
+---
+
+## 6. Verification Commands & Acceptance Criteria
+
+Run after any port or edit (Windows / Linux with `zig c++`, `clang++`, or `g++`):
+
+```bash
+# 1. Core math, containment, primary fixed-point, lerp non-collapse, ramp CV, and ImDrawList smoke render:
+zig c++ -std=c++17 -O2 -Wall -I. \
+  examples/example_rhiden_hud/main_offscreen_verify.cpp \
+  imgui.cpp imgui_draw.cpp imgui_tables.cpp imgui_widgets.cpp imgui_demo.cpp \
+  -o rhiden_verify.exe
+./rhiden_verify.exe out_hud.png
+
+# 2. 4-Mode PoC (Mesh + Primitives + 4x Cascading Blur + Unified Hero):
+zig c++ -std=c++17 -O2 -Wall -I. \
+  examples/example_rhiden_hud/rhiden_unified_poc.cpp \
+  imgui.cpp imgui_draw.cpp imgui_tables.cpp imgui_widgets.cpp \
+  -lgdi32 -luser32 -o rhiden_unified_poc.exe
+./rhiden_unified_poc.exe --export-grid out_4mode.png
+./rhiden_unified_poc.exe --export-hero out_hero.png
+
+# 3. Validate GLSL 450 SDF shader (both stages):
+naga --input-kind glsl --shader-stage vert -D RHIDEN_SDF_VERT=1 examples/example_rhiden_hud/rhiden_sdf_primitives.glsl
+naga --input-kind glsl --shader-stage frag -D RHIDEN_SDF_FRAG=1 examples/example_rhiden_hud/rhiden_sdf_primitives.glsl
+```
+
+**Required PASS thresholds:**
+- `Option 1 S_r = 0.0 / 0.5 / 1.0`: exact (`< 1e-6`)
+- `Fermi picker RT (2000 sRGB)`: `max_err < 2e-3` (actual `~1.7e-6`)
+- `Direct Fermi C^2 contain`: `OOG = 0/64`, `max TRUE dH < 0.05 deg` (actual `0.0000 deg`)
+- `Gnomonic T0 primary-corner fixed-point (6 pure primaries + gray)`: `max_lin_err < 0.015` (actual `0.0000`)
+- `Gnomonic GeodesicLerp mid r (JND)`: `B->R > 28`, `G->R > 28`, `B->W > 24`; `Polar Rose->Mint > 38`
+- `Pleasantness geodesic ramp`: `32-step CV < 3.5%` (actual `0.44%`), strictly rising `B_HK`
+- `naga` GLSL vert & frag: `Validation successful`
