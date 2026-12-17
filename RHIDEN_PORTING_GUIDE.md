@@ -248,3 +248,76 @@ naga --input-kind glsl --shader-stage frag -D RHIDEN_SDF_FRAG=1 examples/example
 - `Gnomonic GeodesicLerp mid r (JND)`: `B->R > 28`, `G->R > 28`, `B->W > 24`; `Polar Rose->Mint > 38`
 - `Pleasantness geodesic ramp`: `32-step CV < 3.5%` (actual `0.44%`), strictly rising `B_HK`
 - `naga` GLSL vert & frag: `Validation successful`
+
+---
+
+## 7. Self-Contained Constants, Matrices & Exact Reference Parity Vectors
+
+For standalone ports that do not copy `imgui.cpp` directly, use these exact constants and verify against the reference table below:
+
+```cpp
+// ST 2084 PQ (10000 nits peak) & SDR working peak
+constexpr double PQ_M1   = 2610.0 / 16384.0;       // 0.1593017578125
+constexpr double PQ_M2   = 2523.0 / 4096.0 * 128.0;// 78.84375
+constexpr double PQ_C1   = 3424.0 / 4096.0;        // 0.8359375
+constexpr double PQ_C2   = 2413.0 / 4096.0 * 32.0; // 18.8515625
+constexpr double PQ_C3   = 2392.0 / 4096.0 * 32.0; // 18.6875
+constexpr double K_ITP   = 720.0;
+constexpr double Y_PEAK  = 203.0;
+constexpr double POOL_A0 = 0.08;
+constexpr double U0_CON  = 0.995;
+constexpr double MARG    = 0.001;
+
+// Linear sRGB [0..1] * 203 nits -> BT.2100 LMS (nits, D65 normalized)
+constexpr double M_SRGB_TO_LMS2100[3][3] = {
+    {  0.295863631569,  0.623290968109,  0.081123891884 },
+    {  0.156180486027,  0.727257580327,  0.116411635313 },
+    {  0.035107934730,  0.156586563073,  0.808288905883 },
+};
+constexpr double M_LMS2100_TO_SRGB[3][3] = {
+    {  6.171106375462, -5.320535046313,  0.146912840459 },
+    { -1.323394108762,  2.560021283638, -0.235877768553 },
+    { -0.011665463540, -0.264845818747,  1.276495910262 },
+};
+
+// PQ(LMS) -> BT.2124 scaled unit ITP (I, T_s = 0.5*C_t, P_s = C_p)
+constexpr double M_LMSP_TO_ITP[3][3] = {
+    { 0.500000000000,  0.500000000000,  0.000000000000 },
+    { 0.806884765625, -1.6617431640625, 0.8548583984375 },
+    { 4.378173828125, -4.245605468750, -0.132568359375 },
+};
+constexpr double M_ITP_TO_LMSP[3][3] = {
+    { 1.000000000000,  0.017218074076,  0.111029625003 },
+    { 1.000000000000, -0.017218074076, -0.111029625003 },
+    { 1.000000000000,  1.120062671421, -0.320627174987 },
+};
+```
+
+**Exact reference vectors at $S_r = 1.0$ (sRGB input, tolerance $\le 10^{-3}$):**
+
+| sRGB Input | `a = pq_inv(I)/203` | `T'` | `P'` | `tau` (JND) | `r` (JND) | `theta` | `B_HK (k=0.25)` |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `White(1, 1, 1)` | `1.000064` | `+0.0920` | `+0.1399` | `155.1154` | `0.1984` | `56.67°` | `0.5807` |
+| `Gray(0.5, 0.5, 0.5)` | `0.214055` | `+0.0826` | `+0.1256` | `114.0669` | `0.1453` | `56.67°` | `0.4271` |
+| `Red(1, 0, 0)` | `0.215988` | `-7.6547` | `+200.8683` | `114.2924` | `63.4111` | `92.18°` | `0.4976` |
+| `Green(0, 1, 0)` | `0.673388` | `-164.7648` | `-35.5023` | `144.1836` | `69.4639` | `192.16°` | `0.5521` |
+| `Blue(0, 0, 1)` | `0.097370` | `+116.0242` | `-116.0423` | `95.0938` | `52.2343` | `315.00°` | `0.4345` |
+| `Yellow(1, 1, 0)` | `0.901128` | `-130.9342` | `+27.4099` | `152.2142` | `65.9122` | `168.18°` | `0.5794` |
+
+**Exact containment & lerp parity checks (`main_offscreen_verify.cpp`):**
+- `Direct Fermi C^2 contain` (`tau = 90`, `r = 180`, 64 angles): `0/64` OOG, `max TRUE dH = 0.0000 deg` vs input `theta`.
+- `Gnomonic T0 primary-corner fixed-point` (6 pure primaries + gray): `max_lin_err = 0.0000` (pure Blue `[0,0,1]` strictly untouched).
+- `ColorRhidenGeodesicLerp(t = 0.5, sr = 1.0)` midpoint Fermi `r`:
+  - `Blue(0.04, 0.17, 1.0) -> Red(1.0, 0.09, 0.27)`: `r = 42.2 JND`
+  - `Green(0.0, 0.90, 0.46) -> Red(1.0, 0.09, 0.27)`: `r = 41.8 JND`
+  - `Blue(0.04, 0.17, 1.0) -> White(1, 1, 1)`: `r = 37.0 JND`
+- `ColorRhidenPolarLerp(Rose(1, 0.28, 0.47) -> Mint(0.22, 0.91, 0.78), 0.5, 1.0)`: `r = 54.6 JND`.
+- `BuildRhidenHealthRamp(pleasantness_mode = true, sr = 1.0)`: `TotalJnd = 128.90`, 32-step `CV = 0.44%`, `B_HK(0 / 50 / 100%) = 0.502 -> 0.532 -> 0.547`.
+
+---
+
+## 8. Note on Reconciling `rhiden-option1` with `origin/master` (`cdda62e9`)
+
+Branch `rhiden-option1` is based on `ef5440de` as a clean, self-contained port snapshot. Upstream `origin/master` independently advanced to `cdda62e9` (`ee25f7d7..cdda62e9`), which defines the unsuffixed `ColorConvertLinearSRGBtoFermi` / `ColorFermi*` functions at fixed $S_r = 0$ and introduces `*Ex(..., sr)` overloads plus `FermiMetricParams`, conformal Slice charts, and `ImGuiColorEditFlags_FermiBrightBooth`.
+
+Because `rhiden-option1` instead routes unsuffixed `ColorConvertLinearSRGBtoFermi` / `ColorFermi*` through app-global `SetRhidenSurround(sr)` (default `1.0f`), **merging `rhiden-option1` into `origin/master` later requires a semantic reconciliation of those surround conventions** (e.g., keeping `master`'s `*Ex(..., sr)` picker APIs intact while routing the new `ColorRhiden*` / `BuildRhiden*` / `ImDrawList::Add*Geodesic*` / `*Rhiden*` APIs through `sr = -1.0f` inheriting `GetRhidenSurround()`), not a mechanical textual merge.
