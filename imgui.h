@@ -3263,6 +3263,9 @@ struct ImGuiRhidenMeshStyle
     float   Alpha;                     // overall opacity multiplier [0..1] (default 1.0)
     int     CpuGridCellPx;             // CPU fallback target cell size in px (default 12, clamped [4..48])
     bool    Behind;                    // true = GPU callback samples live backdrop, false = pure shading
+    bool    AspectNormalize;           // true = auto centered isotropic cover UV crop when UvMin..UvMax is [0,1]^2
+    ImVec2  UvMin;                     // optional normalized UV sub-rect min (default (0,0))
+    ImVec2  UvMax;                     // optional normalized UV sub-rect max (default (1,1))
 
     ImGuiRhidenMeshStyle()
         : MaxPoints(IM_RHIDEN_MESH_MAX_POINTS), MaxInfluences(0)
@@ -3270,7 +3273,8 @@ struct ImGuiRhidenMeshStyle
         , FlowAmplitude(0.0f), FlowSpeed(1.0f), FlowFrequency(2.2f)
         , LinearityThresholdLo(0.05f), LinearityThresholdHi(0.40f)
         , LinearCollapseToEndpoints(false)
-        , Time(-1.0f), Rounding(0.0f), Alpha(1.0f), CpuGridCellPx(12), Behind(false) {}
+        , Time(-1.0f), Rounding(0.0f), Alpha(1.0f), CpuGridCellPx(12), Behind(false)
+        , AspectNormalize(false), UvMin(0.0f, 0.0f), UvMax(1.0f, 1.0f) {}
 };
 
 // Userdata copied into ImDrawCmd::UserCallbackData when scattered mesh GPU callback is active
@@ -3297,6 +3301,8 @@ struct ImGuiRhidenMeshRequest
     float   ProjU[IM_RHIDEN_MESH_MAX_POINTS];       // projected 1-D stop coordinate (p_i - MeanPos) . Axis, ascending
     ImVec2  Axis;                                   // PCA major eigenvector e1
     ImVec2  MeanPos;                                // weighted centroid of control points
+    ImVec2  UvMin;                                  // normalized UV sub-rect min (default (0,0))
+    ImVec2  UvMax;                                  // normalized UV sub-rect max (default (1,1))
     int     Behind;                                 // 1 = sample backdrop, 0 = pure shading
     void*   UserContext;
 };

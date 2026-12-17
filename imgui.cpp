@@ -5220,6 +5220,85 @@ namespace
         }
         eval_indexed(all_idx, m, sq_eff, u_pix, out_q);
     }
+
+    // Boundary-contained divergence-free streamfunction on padded domain [-0.15, 1.15]^2 (span = 1.30):
+    //   psi(x, y, phase) = (1/omega) * sin(omega*(x+0.15)) * sin(omega*(y+0.15)) * g(x, y, phase)
+    //   div(v) == 0 identically, v.n == 0 on boundary (zero mirror01 creases), closed-form Lipschitz bound L(freq).
+    inline void RhidenMeshFlowParams(double freq, double& out_k1, double& out_k2, double& out_L, double& out_vscale)
+    {
+        constexpr double kPi    = 3.14159265358979323846;
+        constexpr double kOmega = kPi / 1.30;
+        const double fr = RhidenClamp(freq, 0.25, 5.0);
+        out_k1 = kPi * (0.50 + 0.25 * fr);
+        out_k2 = kPi * (0.38 + 0.19 * fr);
+        out_L  = kOmega * 1.30 + 1.50 * (out_k1 + out_k2) + 0.75 * (out_k1 * out_k1 + out_k2 * out_k2) / kOmega;
+        out_vscale = 1.0 + 0.25 * (out_k1 + out_k2) / kOmega;
+    }
+
+    inline void RhidenMeshCurlVel(double px, double py, double k1, double k2, double phase, double& out_vx, double& out_vy)
+    {
+        constexpr double kPi    = 3.14159265358979323846;
+        constexpr double kOmega = kPi / 1.30;
+        const double ux = kOmega * (px + 0.15);
+        const double uy = kOmega * (py + 0.15);
+        const double sx = sin(ux), cx = cos(ux);
+        const double sy = sin(uy), cy = cos(uy);
+        const double phi1 = k1 * px - k2 * py + 0.85 * phase;
+        const double phi2 = k2 * px + k1 * py - 0.65 * phase;
+        const double g  = 0.55 * cos(0.55 * phase) + 0.45 * sin(phi1) + 0.30 * cos(phi2);
+        const double gx =  0.45 * k1 * cos(phi1) - 0.30 * k2 * sin(phi2);
+        const double gy = -0.45 * k2 * cos(phi1) - 0.30 * k1 * sin(phi2);
+        const double env = (sx * sy) / kOmega;
+        out_vx =  sx * cy * g + env * gy;
+        out_vy = -cx * sy * g - env * gx;
+    }
+
+    inline void RhidenMeshAdvectPoint(double px, double py, double amp, double freq, double phase, double beta, double& out_x, double& out_y)
+    {
+        out_x = px;
+        out_y = py;
+        const double scale_2d = 1.0 - RhidenClamp(beta, 0.0, 1.0);
+        if (amp <= 1e-6 || scale_2d <= 1e-6)
+            return;
+        double k1, k2, L, vscale;
+        RhidenMeshFlowParams(freq, k1, k2, L, vscale);
+        const double h = (0.72 * amp * scale_2d / vscale) * 0.25;
+        double x = px, y = py;
+        for (int step = 0; step < 4; ++step)
+        {
+            double vx0, vy0, vx1, vy1;
+            RhidenMeshCurlVel(x, y, k1, k2, phase, vx0, vy0);
+            RhidenMeshCurlVel(x + 0.5 * h * vx0, y + 0.5 * h * vy0, k1, k2, phase, vx1, vy1);
+            x += h * vx1;
+            y += h * vy1;
+        }
+        out_x = RhidenClamp(x, -0.14, 1.14);
+        out_y = RhidenClamp(y, -0.14, 1.14);
+    }
+
+    inline void RhidenMeshWarpUV(double u, double v, double amp, double freq, double phase, double& out_x, double& out_y)
+    {
+        out_x = u;
+        out_y = v;
+        if (amp <= 1e-6)
+            return;
+        double k1, k2, L, vscale;
+        RhidenMeshFlowParams(freq, k1, k2, L, vscale);
+        // Jacobian-normalized step guarantees ||D(Phi - I)|| <= 0.48 < 1.0 (strictly diffeomorphic, zero folding/marbling)
+        const double t_uv = (0.48 * tanh(2.2 * amp)) / L;
+        const double h = 0.5 * t_uv;
+        double x = u, y = v;
+        for (int step = 0; step < 2; ++step)
+        {
+            double vx0, vy0, vx1, vy1;
+            RhidenMeshCurlVel(x, y, k1, k2, phase, vx0, vy0);
+            RhidenMeshCurlVel(x + 0.5 * h * vx0, y + 0.5 * h * vy0, k1, k2, phase, vx1, vy1);
+            x += h * vx1;
+            y += h * vy1;
+        }
+        out_x = x;
+        out_y = y;
+    }
 }
 
 void ImGui::RhidenMeshStepPoints(ImGuiRhidenMeshPoint* points, int count, float dt, float bounds_margin)
@@ -5268,6 +5347,8 @@ void ImGui::RhidenMeshSolve(const ImGuiRhidenMeshPoint* points, int count, const
     out_req->Behind                   = st.Behind ? 1 : 0;
     out_req->Axis                     = ImVec2(1.0f, 0.0f);
     out_req->MeanPos                  = ImVec2(0.5f, 0.5f);
+    out_req->UvMin                    = st.UvMin;
+    out_req->UvMax                    = st.UvMax;
     out_req->Beta                     = 0.0f;
     out_req->Rho                      = 1.0f;
 
@@ -5477,11 +5558,18 @@ void ImGui::RhidenMeshSolve(const ImGuiRhidenMeshPoint* points, int count, const
     out_req->MeanPos = ImVec2(static_cast<float>(mean_x), static_cast<float>(mean_y));
     out_req->Beta    = static_cast<float>(beta);
     out_req->Rho     = static_cast<float>(rho);
+    const double flow_amp   = static_cast<double>(out_req->FlowAmplitude);
+    const double flow_freq  = static_cast<double>(out_req->FlowFrequency);
+    const double flow_phase = static_cast<double>(out_req->Time) * static_cast<double>(out_req->FlowSpeed);
     for (int i = 0; i < n; ++i)
     {
         out_req->Q4[i]    = ImVec4(static_cast<float>(work[i].Q4[0]), static_cast<float>(work[i].Q4[1]),
                                    static_cast<float>(work[i].Q4[2]), static_cast<float>(work[i].Q4[3]));
-        out_req->Pos[i]   = work[i].Pos;
+        double ax = static_cast<double>(work[i].Pos.x);
+        double ay = static_cast<double>(work[i].Pos.y);
+        if (n > 1 && flow_amp > 1e-6 && beta < 1.0 - 1e-6)
+            RhidenMeshAdvectPoint(ax, ay, flow_amp, flow_freq, flow_phase, beta, ax, ay);
+        out_req->Pos[i]   = ImVec2(static_cast<float>(ax), static_cast<float>(ay));
         out_req->Sigma[i] = static_cast<float>(work[i].Sigma);
         const double w_cl = (work[i].Weight > 1e-6) ? work[i].Weight : 1e-6;
         out_req->Eta[i]   = static_cast<float>(log(w_cl));
@@ -5510,40 +5598,15 @@ ImGui::RGB ImGui::RhidenMeshEvalUVLinear(const ImGuiRhidenMeshRequest& req, floa
     if (n == 1)
         return decode_contained(req.Q4[0].x, req.Q4[0].y, req.Q4[0].z);
 
-    // 1. Divergence-free analytical curl warp: 2-step RK2 midpoint advection along (dpsi/dy, -dpsi/dx) / f
-    //    with area-preserving continuous mirror fold into [0, 1]^2 so high-amplitude flow swirls richly through
-    //    all control points without stalling on exterior edges.
+    // 1. Strictly diffeomorphic, Jacobian-normalized boundary-contained curl warp (div(v) == 0, zero mirror seams).
+    //    Primary sweeping motion comes from smooth RK2 control-point advection in RhidenMeshSolve so high Motion/Speed
+    //    never folds or marbles the color map.
     double x = static_cast<double>(u);
     double y = static_cast<double>(v);
     if (req.FlowAmplitude > 1e-6f)
     {
-        const double t   = static_cast<double>((time_sec >= 0.0f) ? time_sec : req.Time) * static_cast<double>(req.FlowSpeed);
-        const double f   = static_cast<double>(req.FlowFrequency) * 3.14159265358979323846;
-        const double h   = 0.5 * static_cast<double>(req.FlowAmplitude);
-        auto curl_vel = [&](double px, double py, double& out_vx, double& out_vy)
-        {
-            const double a1 = f * px + 0.7 * t;
-            const double b1 = f * py - 0.5 * t;
-            const double a2 = 1.9 * f * px - 1.1 * f * py + 0.9 * t;
-            const double b2 = 1.3 * f * px + 1.7 * f * py - 0.8 * t;
-            out_vx = -sin(a1) * sin(b1) + 0.45 * (-1.1 * cos(a2) * cos(b2) - 1.7 * sin(a2) * sin(b2));
-            out_vy = -cos(a1) * cos(b1) - 0.45 * ( 1.9 * cos(a2) * cos(b2) - 1.3 * sin(a2) * sin(b2));
-        };
-        auto mirror01 = [](double v_in) -> double
-        {
-            const double m = v_in - 2.0 * floor(v_in * 0.5);
-            return 1.0 - fabs(m - 1.0);
-        };
-        for (int step = 0; step < 2; ++step)
-        {
-            double vx0, vy0, vx1, vy1;
-            curl_vel(x, y, vx0, vy0);
-            curl_vel(x + 0.5 * h * vx0, y + 0.5 * h * vy0, vx1, vy1);
-            x += h * vx1;
-            y += h * vy1;
-        }
-        x = mirror01(x);
-        y = mirror01(y);
+        const double phase = static_cast<double>((time_sec >= 0.0f) ? time_sec : req.Time) * static_cast<double>(req.FlowSpeed);
+        RhidenMeshWarpUV(x, y, static_cast<double>(req.FlowAmplitude), static_cast<double>(req.FlowFrequency), phase, x, y);
     }
 
     const double beta = RhidenClamp(static_cast<double>(req.Beta), 0.0, 1.0);

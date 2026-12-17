@@ -25,7 +25,7 @@
 
 #define RHIDEN_MESH_MAX_POINTS 64
 
-// Compact std140 UBO: 96B header + 2048B points (64 * 32B = 2 KiB) = 2144B total
+// Compact std140 UBO: 112B header + 2048B points (64 * 32B = 2 KiB) = 2160B total
 // For OpenGL 3.30 drop `binding = 0` and replace `gl_VertexIndex` with `gl_VertexID`.
 layout(std140, binding = 0) uniform RhidenMeshUniforms {
     vec4  u_rect;                           // (min.x, min.y, max.x, max.y) in screen px
@@ -33,6 +33,7 @@ layout(std140, binding = 0) uniform RhidenMeshUniforms {
     vec4  u_flow;                           // (vitality, flow_amp, flow_freq, flow_phase = time * speed)
     vec4  u_pca;                            // (axis.x, axis.y, mean.x, mean.y)
     vec4  u_metric;                         // (surround_sr, beta, rho, 0.0)
+    vec4  u_uv_rect;                        // (uv_min.x, uv_min.y, uv_max.x, uv_max.y)
     ivec4 u_flags;                          // (count, max_influences, endpoint_only, linear_out)
     vec4  u_q4[RHIDEN_MESH_MAX_POINTS];     // (I, T', P', s^2) packed on CPU, sorted by ascending u_i
     vec4  u_geom[RHIDEN_MESH_MAX_POINTS];   // (pos.x, pos.y, inv_2sigma2 = 0.5/(sigma*sigma), eta = log(w))
@@ -188,28 +189,40 @@ vec3 contain_gnomonic_to_lin_srgb(float I_in, float tp, float pp, RParams p) {
     return clamp(gnomonic_to_lin_srgb(I, scale * tp, scale * pp, p), vec3(0.0), vec3(1.0));
 }
 
-// Analytical divergence-free curl velocity: v = (dpsi/dy, -dpsi/dx) / f
-vec2 curl_vel(vec2 p, float f, float phase) {
-    float a1 = f * p.x + 0.7 * phase;
-    float b1 = f * p.y - 0.5 * phase;
-    float a2 = 1.9 * f * p.x - 1.1 * f * p.y + 0.9 * phase;
-    float b2 = 1.3 * f * p.x + 1.7 * f * p.y - 0.8 * phase;
-    float vx = -sin(a1) * sin(b1) + 0.45 * (-1.1 * cos(a2) * cos(b2) - 1.7 * sin(a2) * sin(b2));
-    float vy = -cos(a1) * cos(b1) - 0.45 * ( 1.9 * cos(a2) * cos(b2) - 1.3 * sin(a2) * sin(b2));
-    return vec2(vx, vy);
+// Boundary-contained divergence-free curl velocity on padded domain [-0.15, 1.15]^2:
+//   psi(x, y, phase) = (1/omega) * sin(omega*(x+0.15)) * sin(omega*(y+0.15)) * g(x, y, phase)
+//   div(v) == 0 identically, v.n == 0 on boundary (zero mirror seams).
+vec2 curl_vel(vec2 p, float k1, float k2, float phase) {
+    const float OMEGA = PI / 1.30;
+    float ux = OMEGA * (p.x + 0.15);
+    float uy = OMEGA * (p.y + 0.15);
+    float sx = sin(ux), cx = cos(ux);
+    float sy = sin(uy), cy = cos(uy);
+    float phi1 = k1 * p.x - k2 * p.y + 0.85 * phase;
+    float phi2 = k2 * p.x + k1 * p.y - 0.65 * phase;
+    float g  = 0.55 * cos(0.55 * phase) + 0.45 * sin(phi1) + 0.30 * cos(phi2);
+    float gx =  0.45 * k1 * cos(phi1) - 0.30 * k2 * sin(phi2);
+    float gy = -0.45 * k2 * cos(phi1) - 0.30 * k1 * sin(phi2);
+    float env = (sx * sy) / OMEGA;
+    return vec2(sx * cy * g + env * gy, -cx * sy * g - env * gx);
 }
 
-// 2-step RK2 midpoint curl advection with continuous area-preserving [0, 1]^2 mirror fold
+// Strictly diffeomorphic, Jacobian-normalized 2-step RK2 curl warp (||D(Phi - I)|| <= 0.48 < 1.0)
 vec2 curl_warp(vec2 uv, float amp, float freq, float phase) {
     if (amp <= 1e-6) return uv;
-    float f = freq * PI;
-    float h = 0.5 * amp;
+    const float OMEGA = PI / 1.30;
+    float fr = clamp(freq, 0.25, 5.0);
+    float k1 = PI * (0.50 + 0.25 * fr);
+    float k2 = PI * (0.38 + 0.19 * fr);
+    float L  = OMEGA * 1.30 + 1.50 * (k1 + k2) + 0.75 * (k1 * k1 + k2 * k2) / OMEGA;
+    float t_uv = (0.48 * tanh(clamp(2.2 * amp, -20.0, 20.0))) / L;
+    float h = 0.5 * t_uv;
     vec2 p = uv;
-    vec2 v0 = curl_vel(p, f, phase);
-    p += h * curl_vel(p + 0.5 * h * v0, f, phase);
-    vec2 v1 = curl_vel(p, f, phase);
-    p += h * curl_vel(p + 0.5 * h * v1, f, phase);
-    return vec2(1.0) - abs(mod(p, 2.0) - vec2(1.0));
+    vec2 v0 = curl_vel(p, k1, k2, phase);
+    p += h * curl_vel(p + 0.5 * h * v0, k1, k2, phase);
+    vec2 v1 = curl_vel(p, k1, k2, phase);
+    p += h * curl_vel(p + 0.5 * h * v1, k1, k2, phase);
+    return p;
 }
 
 // Evaluate piecewise-linear 1-D stops along sorted PCA axis (O(1) registers, tie-symmetric)
@@ -361,7 +374,8 @@ void main() {
     if (alpha <= 1e-4) discard;
 
     RParams rp = get_rparams(u_metric.x);
-    vec2 uv = clamp((v_px - rmin) / rsz, vec2(0.0), vec2(1.0));
+    vec2 uv_local = clamp((v_px - rmin) / rsz, vec2(0.0), vec2(1.0));
+    vec2 uv = mix(u_uv_rect.xy, u_uv_rect.zw, uv_local);
     vec2 x_pos = curl_warp(uv, u_flow.y, u_flow.z, u_flow.w);
 
     vec4 q;

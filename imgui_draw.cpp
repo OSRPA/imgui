@@ -3710,6 +3710,16 @@ void ImDrawList::AddRhidenMeshGradient(const ImVec2& p_min, const ImVec2& p_max,
     req.Min      = p_min;
     req.Max      = p_max;
     req.Rounding = r;
+    const bool default_uv = (ImFabs(req.UvMin.x) < 1e-5f && ImFabs(req.UvMin.y) < 1e-5f &&
+                             ImFabs(req.UvMax.x - 1.0f) < 1e-5f && ImFabs(req.UvMax.y - 1.0f) < 1e-5f);
+    if (st.AspectNormalize && default_uv)
+    {
+        const float max_dim = ImMax(w, h);
+        const float span_u  = w / max_dim;
+        const float span_v  = h / max_dim;
+        req.UvMin = ImVec2(0.5f - 0.5f * span_u, 0.5f - 0.5f * span_v);
+        req.UvMax = ImVec2(0.5f + 0.5f * span_u, 0.5f + 0.5f * span_v);
+    }
 
     void* user_ctx = NULL;
     ImDrawCallback mesh_cb = ImGui::GetRhidenMeshCallback(&user_ctx);
@@ -3734,10 +3744,13 @@ void ImDrawList::AddRhidenMeshGradient(const ImVec2& p_min, const ImVec2& p_max,
     PrimReserve(nx * ny * 6, (nx + 1) * (ny + 1));
     const ImDrawIdx base = (ImDrawIdx)_VtxCurrentIdx;
     const float inv_w = 1.0f / w;
+    const float uv_dx = req.UvMax.x - req.UvMin.x;
+    const float uv_dy = req.UvMax.y - req.UvMin.y;
     for (int iy = 0; iy <= ny; ++iy)
     {
         const float fy = (float)iy / (float)ny;
         const float y = p_min.y + h * fy;
+        const float v_eval = req.UvMin.y + uv_dy * fy;
         float x0, x1;
         RhidenRoundedRectChordX(p_min, p_max, r_tl, r_tr, r_br, r_bl, y, x0, x1);
         for (int ix = 0; ix <= nx; ++ix)
@@ -3745,7 +3758,8 @@ void ImDrawList::AddRhidenMeshGradient(const ImVec2& p_min, const ImVec2& p_max,
             const float fx = (float)ix / (float)nx;
             const float x = x0 + (x1 - x0) * fx;
             const float u_glob = ImClamp((x - p_min.x) * inv_w, 0.0f, 1.0f);
-            const ImU32 col = ImGui::ColorConvertFloat4ToU32(ImGui::RhidenMeshEvalUV(req, u_glob, fy));
+            const float u_eval = req.UvMin.x + uv_dx * u_glob;
+            const ImU32 col = ImGui::ColorConvertFloat4ToU32(ImGui::RhidenMeshEvalUV(req, u_eval, v_eval));
             IM_APPEND_VTX(x, y, uv, col);
         }
     }
