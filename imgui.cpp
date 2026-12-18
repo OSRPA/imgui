@@ -1314,6 +1314,35 @@ IMPLEMENTING SUPPORT for ImGuiBackendFlags_RendererHasTextures:
 // System includes
 #include <stdio.h>      // vsnprintf, sscanf, printf
 #include <stdint.h>     // intptr_t
+#include <stdlib.h>     // getenv
+#if (defined(_M_X64) || defined(_M_AMD64) || defined(__x86_64__)) && !defined(IMGUI_DISABLE_RHIDEN_SIMD)
+#define IMGUI_RHIDEN_X64_SIMD 1
+#include <immintrin.h>
+#if defined(_MSC_VER)
+#include <intrin.h>
+#else
+#include <cpuid.h>
+#endif
+#if defined(__clang__)
+#define IMGUI_RHIDEN_AVX2_FN     __declspec(noinline) __attribute__((target("avx2,fma")))
+#define IMGUI_RHIDEN_AVX2_INLINE __forceinline __attribute__((target("avx2,fma")))
+#define IMGUI_RHIDEN_XSAVE_FN    __declspec(noinline) __attribute__((target("xsave")))
+#elif defined(_MSC_VER)
+#define IMGUI_RHIDEN_AVX2_FN     __declspec(noinline)
+#define IMGUI_RHIDEN_AVX2_INLINE __forceinline
+#define IMGUI_RHIDEN_XSAVE_FN    __declspec(noinline)
+#elif defined(__GNUC__)
+#define IMGUI_RHIDEN_AVX2_FN     __attribute__((noinline, target("avx2,fma")))
+#define IMGUI_RHIDEN_AVX2_INLINE __attribute__((always_inline, target("avx2,fma"))) inline
+#define IMGUI_RHIDEN_XSAVE_FN    __attribute__((noinline, target("xsave")))
+#else
+#define IMGUI_RHIDEN_AVX2_FN
+#define IMGUI_RHIDEN_AVX2_INLINE inline
+#define IMGUI_RHIDEN_XSAVE_FN
+#endif
+#else
+#define IMGUI_RHIDEN_X64_SIMD 0
+#endif
 #ifndef IMGUI_DISABLE_TIME_FUNCTIONS
 #include <time.h>       // time(), localtime_r()/localtime_s()
 #if defined(_WIN32)
@@ -2944,23 +2973,1019 @@ IMGUI_API ImU32 ImAlphaBlendColors(ImU32 col_a, ImU32 col_b)
 
 ImVec4 ImGui::ColorConvertU32ToFloat4(ImU32 in)
 {
+#if IMGUI_RHIDEN_X64_SIMD && (IM_COL32_R_SHIFT == 0) && (IM_COL32_G_SHIFT == 8) && (IM_COL32_B_SHIFT == 16) && (IM_COL32_A_SHIFT == 24)
+    const __m128i z = _mm_setzero_si128();
+    __m128i v = _mm_cvtsi32_si128(static_cast<int>(in));
+    v = _mm_unpacklo_epi8(v, z);
+    v = _mm_unpacklo_epi16(v, z);
+    const __m128 f = _mm_mul_ps(_mm_cvtepi32_ps(v), _mm_set1_ps(1.0f / 255.0f));
+    ImVec4 out;
+    _mm_storeu_ps(&out.x, f);
+    return out;
+#else
     float s = 1.0f / 255.0f;
     return ImVec4(
         ((in >> IM_COL32_R_SHIFT) & 0xFF) * s,
         ((in >> IM_COL32_G_SHIFT) & 0xFF) * s,
         ((in >> IM_COL32_B_SHIFT) & 0xFF) * s,
         ((in >> IM_COL32_A_SHIFT) & 0xFF) * s);
+#endif
 }
 
 ImU32 ImGui::ColorConvertFloat4ToU32(const ImVec4& in)
 {
+#if IMGUI_RHIDEN_X64_SIMD && (IM_COL32_R_SHIFT == 0) && (IM_COL32_G_SHIFT == 8) && (IM_COL32_B_SHIFT == 16) && (IM_COL32_A_SHIFT == 24)
+    __m128 v = _mm_loadu_ps(&in.x);
+    v = _mm_min_ps(_mm_max_ps(v, _mm_setzero_ps()), _mm_set1_ps(1.0f));
+    v = _mm_add_ps(_mm_mul_ps(v, _mm_set1_ps(255.0f)), _mm_set1_ps(0.5f));
+    __m128i vi = _mm_cvttps_epi32(v);
+    vi = _mm_packs_epi32(vi, vi);
+    vi = _mm_packus_epi16(vi, vi);
+    return static_cast<ImU32>(_mm_cvtsi128_si32(vi));
+#else
     ImU32 out;
     out  = ((ImU32)IM_F32_TO_INT8_SAT(in.x)) << IM_COL32_R_SHIFT;
     out |= ((ImU32)IM_F32_TO_INT8_SAT(in.y)) << IM_COL32_G_SHIFT;
     out |= ((ImU32)IM_F32_TO_INT8_SAT(in.z)) << IM_COL32_B_SHIFT;
     out |= ((ImU32)IM_F32_TO_INT8_SAT(in.w)) << IM_COL32_A_SHIFT;
     return out;
+#endif
 }
+
+//-----------------------------------------------------------------------------
+// [SECTION] Shared SIMD / Polynomial Math Foundation (Runtime CPUID Dispatch)
+// Pure x64 SSE2 baseline + runtime-dispatched AVX2+FMA (zero .tls, plain .bss POD)
+//-----------------------------------------------------------------------------
+
+namespace
+{
+#if IMGUI_RHIDEN_X64_SIMD
+    int g_RhidenCpuCaps; // plain .bss POD: 0=uninit, 1=SSE2, 2=AVX2+FMA
+
+    IMGUI_RHIDEN_XSAVE_FN static unsigned long long RhidenReadXcr0()
+    {
+#if defined(_MSC_VER)
+        return static_cast<unsigned long long>(_xgetbv(0));
+#else
+        unsigned int lo = 0, hi = 0;
+        __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+        return (static_cast<unsigned long long>(hi) << 32) | static_cast<unsigned long long>(lo);
+#endif
+    }
+
+#if defined(_MSC_VER)
+    __declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+    __attribute__((noinline))
+#endif
+    static int RhidenDetectAvx2Fma()
+    {
+        const char* force_sse2 = getenv("RHIDEN_FORCE_SSE2");
+        if (force_sse2 && force_sse2[0] == '1' && force_sse2[1] == '\0')
+        {
+            g_RhidenCpuCaps = 1;
+            return 1;
+        }
+        int regs[4] = { 0, 0, 0, 0 };
+#if defined(_MSC_VER)
+        __cpuid(regs, 0);
+#else
+        __cpuid(0, regs[0], regs[1], regs[2], regs[3]);
+#endif
+        if (regs[0] < 7)
+        {
+            g_RhidenCpuCaps = 1;
+            return 1;
+        }
+#if defined(_MSC_VER)
+        __cpuid(regs, 1);
+#else
+        __cpuid(1, regs[0], regs[1], regs[2], regs[3]);
+#endif
+        const bool has_fma     = (regs[2] & (1 << 12)) != 0;
+        const bool has_osxsave = (regs[2] & (1 << 27)) != 0;
+        const bool has_avx     = (regs[2] & (1 << 28)) != 0;
+        if (!has_fma || !has_osxsave || !has_avx)
+        {
+            g_RhidenCpuCaps = 1;
+            return 1;
+        }
+        if ((RhidenReadXcr0() & 0x6ULL) != 0x6ULL)
+        {
+            g_RhidenCpuCaps = 1;
+            return 1;
+        }
+#if defined(_MSC_VER)
+        __cpuidex(regs, 7, 0);
+#else
+        __cpuid_count(7, 0, regs[0], regs[1], regs[2], regs[3]);
+#endif
+        const bool has_avx2 = (regs[1] & (1 << 5)) != 0;
+        g_RhidenCpuCaps = has_avx2 ? 2 : 1;
+        return g_RhidenCpuCaps;
+    }
+
+    inline bool RhidenHasAvx2Fma()
+    {
+        int caps = g_RhidenCpuCaps;
+        if (caps == 0)
+            caps = RhidenDetectAvx2Fma();
+        return caps == 2;
+    }
+#else
+    inline bool RhidenHasAvx2Fma() { return false; }
+#endif
+
+    // Verified FP64 & FP32 Chebyshev polynomial coefficients (max_u8_err=(0,0), max_contain_dH=0.0000deg)
+    constexpr double kSimdS2lPoly9[10] = {
+         2.32768771580462511e-02,  1.50375655903626027e+00, -1.76195224526519056e+00,
+         3.86130185114825597e+00, -6.72052177183777211e+00,  8.47556146596304316e+00,
+        -7.41390417698866067e+00,  4.25199252914906545e+00, -1.43560212728118453e+00,
+         2.16091049209324287e-01
+    };
+    constexpr double kSimdL2sPoly10[11] = {
+        -5.68909889229998675e-02,  9.53175151705658169e-02,  1.68293432995471148e+00,
+        -2.14263351777160072e+00,  3.98615550699995902e+00, -6.07392701469149721e+00,
+         6.89388704090726012e+00, -5.53785861264164225e+00,  2.96014706043940645e+00,
+        -9.41886376218554977e-01,  1.34755059602882060e-01
+    };
+    constexpr float kSimdS2lF32[8] = {
+         2.8462264514e-02f,  1.4245190304e+00f, -1.2395655560e+00f,  1.9107145749e+00f,
+        -2.1722021445e+00f,  1.6032844248e+00f, -6.8137596880e-01f,  1.2616356329e-01f
+    };
+    constexpr float kSimdL2sF32[9] = {
+        -5.7812325916e-02f,  1.1300099353e-01f,  1.5357030306e+00f, -1.4419723285e+00f,
+         1.8735167716e+00f, -1.8515818063e+00f,  1.2215813756e+00f, -4.7369167228e-01f,
+         8.1256006032e-02f
+    };
+    constexpr double kSimdPqInvHi[13] = {
+         6.39559438154302384e-04,  3.38418475122845841e-02,  1.68472098304369027e+01,
+         9.70093712207828673e+01,  5.82488338989702470e+02, -1.00329578944822424e+03,
+         8.89104763882920452e+03, -2.62639497071305377e+04,  6.80655416757424828e+04,
+        -1.13042214276539395e+05,  1.31478694055229949e+05, -9.00198620081781410e+04,
+         3.09843386445174328e+04
+    };
+    constexpr double kSimdPqInvLo[12] = {
+        -3.14623627405695336e-05,  4.27272892431026854e-02,  1.97825535589643451e+01,
+        -1.64220997823636822e+02,  1.35281104186328997e+04, -4.39219587031185452e+05,
+         1.04694544827028997e+07, -1.75129731298585325e+08,  2.00558555818516731e+09,
+        -1.49412751525211163e+10,  6.51571560909458694e+10, -1.26100204447205307e+11
+    };
+    constexpr double kSimdPqFwdMob10[11] = {
+         4.13516838488579730e-01,  7.87347663987602786e+00, -8.05411778028191527e+00,
+        -2.19887879263073472e+02,  2.86866693764167894e+03, -2.35891704249559953e+04,
+         1.44380396079007565e+05, -6.30821324791177991e+05,  1.63607945464849519e+06,
+        -1.02062457301044348e+06, -4.14917990159437479e+06
+    };
+    // FP32 PQ_fwd SDR Mobius^16 on L_nits in [0, 207.06] with ym = (L_nits/10000)^m1, z = ym/(1 + 17.55*ym)
+    // (max err 1.15e-6, exact ST 2084 black floor c0^16 = 7.309562e-7, 50k RGB round-trip max_u8_err = 0)
+    constexpr float kSimdPqMobBSdrF32 = 17.55f;
+    constexpr float kSimdPqFwdSdr5F32[6] = {
+         4.135168493e-01f,  7.873485565e+00f,  5.078741837e+01f,
+         9.971949768e+01f, -1.352298737e+02f, -8.291297913e+01f
+    };
+    // FP64 minimax odd polynomial for atan(z)/z on |z| <= tan(pi/8) = sqrt(2)-1 (max err 2.7e-13)
+    constexpr double kSimdAtanPoly7D[8] = {
+         9.99999999999244160e-01, -3.33333332769175150e-01,  1.99999930530120856e-01, -1.42853865335569319e-01,
+         1.11034565686509754e-01, -8.99255000757487738e-02,  6.97418551175844059e-02, -3.76549051723915409e-02
+    };
+    // FP32 PQ_inv in [0, 0.58276] scaled to normalized linear SDR (L_nits / 203.0f = 1.02f * PQ_INV10_C, max_u8_err=0)
+    constexpr float kSimdPqInv10SdrF32[11] = {
+        1.02f * -1.182752740e-07f,
+        1.02f *  2.682987542e-04f,
+        1.02f *  8.136239648e-02f,
+        1.02f *  4.320153892e-01f,
+        1.02f *  3.380942822e+00f,
+        1.02f * -8.764663696e+00f,
+        1.02f *  5.607023621e+01f,
+        1.02f * -1.376244812e+02f,
+        1.02f *  2.533328705e+02f,
+        1.02f * -2.432482605e+02f,
+        1.02f *  1.210565262e+02f
+    };
+
+    constexpr double kSimdPqM1      = 2610.0 / 16384.0;
+    constexpr double kSimdPqInvM1   = 16384.0 / 2610.0;
+    constexpr double kSimdPqM2      = (2523.0 / 4096.0) * 128.0;
+    constexpr double kSimdPqInvM2   = 4096.0 / (2523.0 * 128.0);
+    constexpr double kSimdPqC1      = 3424.0 / 4096.0;
+    constexpr double kSimdPqC2      = (2413.0 / 4096.0) * 32.0;
+    constexpr double kSimdPqC3      = (2392.0 / 4096.0) * 32.0;
+    constexpr double kSimdPqMobB    = 10.07632976;
+    constexpr double kSimdPqFwdZero = 7.30955902578396646e-07; // exact ST 2084 c1^m2 = PQ_fwd(0)
+    constexpr double kSimdInvLn2    = 1.44269504088896340736;
+    constexpr double kSimdTwoInvLn2 = 2.88539008177792681472;
+    constexpr double kSimdLn2       = 0.69314718055994530942;
+
+    // Fast FP64 log2 (x > 0), Estrin deg-6 in f^2, max error 6.5e-13, zero CRT calls
+    inline double RhidenLog2PosD(double x)
+    {
+        ImU64 b = 0;
+        memcpy(&b, &x, sizeof(b));
+        const ImU64 adj = b + 0x00095F619980C433ULL;
+        const int e = static_cast<int>(adj >> 52) - 1023;
+        const ImU64 mb = (adj & 0x000FFFFFFFFFFFFFULL) + 0x3FE6A09E667F3BCDULL;
+        double m = 1.0;
+        memcpy(&m, &mb, sizeof(m));
+        const double f = (m - 1.0) / (m + 1.0);
+        const double f2 = f * f;
+        const double f4 = f2 * f2;
+        const double p01 = 1.0 + (1.0 / 3.0) * f2;
+        const double p23 = (1.0 / 5.0) + (1.0 / 7.0) * f2;
+        const double p45 = (1.0 / 9.0) + (1.0 / 11.0) * f2;
+        const double p03 = p01 + p23 * f4;
+        const double p46 = p45 + (1.0 / 13.0) * f4;
+        const double p   = p03 + p46 * (f4 * f4);
+        return static_cast<double>(e) + kSimdTwoInvLn2 * f * p;
+    }
+
+    // Fast FP64 exp2, Estrin deg-10 in u, max relative error 3.0e-13, zero CRT calls
+    inline double RhidenExp2D(double x)
+    {
+        if (x < -1022.0) return 0.0;
+        if (x > 1023.0) x = 1023.0;
+        const int n = static_cast<int>(x >= 0.0 ? (x + 0.5) : (x - 0.5));
+        const double u  = (x - static_cast<double>(n)) * kSimdLn2;
+        const double u2 = u * u;
+        const double u4 = u2 * u2;
+        const double u8 = u4 * u4;
+        const double p01 = 1.0 + u;
+        const double p23 = 0.5 + (1.0 / 6.0) * u;
+        const double p45 = (1.0 / 24.0) + (1.0 / 120.0) * u;
+        const double p67 = (1.0 / 720.0) + (1.0 / 5040.0) * u;
+        const double p89 = (1.0 / 40320.0) + (1.0 / 362880.0) * u;
+        const double p03 = p01 + p23 * u2;
+        const double p47 = p45 + p67 * u2;
+        const double p8a = p89 + (1.0 / 3628800.0) * u2;
+        const double p   = (p03 + p47 * u4) + p8a * u8;
+        const ImU64 pb = static_cast<ImU64>(n + 1023) << 52;
+        double pow2 = 1.0;
+        memcpy(&pow2, &pb, sizeof(pow2));
+        return p * pow2;
+    }
+
+    inline double RhidenPowPosD(double base, double exp_val)
+    {
+        if (base <= 0.0) return 0.0;
+        return RhidenExp2D(exp_val * RhidenLog2PosD(base));
+    }
+
+    // Fast FP64 sinh(x) for x >= 0 (max rel err < 4e-13, zero CRT calls)
+    inline double RhidenSinhPosD(double x)
+    {
+        if (x <= 0.0) return 0.0;
+        if (x < 0.25)
+        {
+            const double x2 = x * x;
+            const double x4 = x2 * x2;
+            const double p01 = 1.0 + (1.0 / 6.0) * x2;
+            const double p23 = (1.0 / 120.0) + (1.0 / 5040.0) * x2;
+            return x * (p01 + p23 * x4 + (1.0 / 362880.0) * (x4 * x4));
+        }
+        const double e = RhidenExp2D(x * kSimdInvLn2);
+        return 0.5 * (e - 1.0 / e);
+    }
+
+    // Fast FP64 asinh(x) for x >= 0 (max rel err < 1e-12, zero CRT calls)
+    inline double RhidenAsinhPosD(double x)
+    {
+        if (x <= 0.0) return 0.0;
+        if (x < 0.125)
+        {
+            const double x2 = x * x;
+            const double x4 = x2 * x2;
+            const double p01 = 1.0 - (1.0 / 6.0) * x2;
+            const double p23 = (3.0 / 40.0) - (5.0 / 112.0) * x2;
+            return x * (p01 + p23 * x4 + (35.0 / 1152.0) * (x4 * x4));
+        }
+        return RhidenLog2PosD(x + sqrt(x * x + 1.0)) * kSimdLn2;
+    }
+
+    // Fast FP64 tanh(x) for x >= 0 (max abs err < 4e-13, zero CRT calls)
+    inline double RhidenTanhPosD(double x)
+    {
+        if (x <= 0.0) return 0.0;
+        if (x >= 20.0) return 1.0;
+        if (x < 0.125)
+        {
+            const double x2 = x * x;
+            const double x4 = x2 * x2;
+            const double p01 = 1.0 - (1.0 / 3.0) * x2;
+            const double p23 = (2.0 / 15.0) - (17.0 / 315.0) * x2;
+            return x * (p01 + p23 * x4 + (62.0 / 2835.0) * (x4 * x4));
+        }
+        const double e2 = RhidenExp2D(-2.0 * x * kSimdInvLn2);
+        return (1.0 - e2) / (1.0 + e2);
+    }
+
+    // Fast FP64 simultaneous sin/cos (Cody-Waite 3-part pi/2 + Estrin, max err ~1.1e-15, zero CRT calls)
+    inline void RhidenSinCosD(double theta, double& out_s, double& out_c)
+    {
+        const double qd = floor(theta * (2.0 / 3.14159265358979323846) + 0.5);
+        const long long qi = static_cast<long long>(qd);
+        const double r = ((theta - qd * 1.57079632673412561417e+00) - qd * 6.07710050650619224932e-11) - qd * (-1.99057153078518678502e-21);
+        const double r2 = r * r;
+        const double r4 = r2 * r2;
+        const double r8 = r4 * r4;
+        const double s01 = 1.0 - (1.0 / 6.0) * r2;
+        const double s23 = (1.0 / 120.0) - (1.0 / 5040.0) * r2;
+        const double s45 = (1.0 / 362880.0) - (1.0 / 39916800.0) * r2;
+        const double s67 = (1.0 / 6227020800.0) - (1.0 / 1307674368000.0) * r2;
+        const double sp  = r * ((s01 + s23 * r4) + (s45 + s67 * r4) * r8);
+        const double c01 = 1.0 - 0.5 * r2;
+        const double c23 = (1.0 / 24.0) - (1.0 / 720.0) * r2;
+        const double c45 = (1.0 / 40320.0) - (1.0 / 3628800.0) * r2;
+        const double c67 = (1.0 / 479001600.0) - (1.0 / 87178291200.0) * r2;
+        const double cp  = (c01 + c23 * r4) + (c45 + c67 * r4) * r8;
+        const bool swap  = (qi & 1LL) != 0;
+        double s = swap ? cp : sp;
+        double c = swap ? sp : cp;
+        if ((qi & 2LL) != 0) s = -s;
+        if (((qi + 1LL) & 2LL) != 0) c = -c;
+        out_s = s;
+        out_c = c;
+    }
+
+    // Fast FP64 atan2(y, x) returning [-pi, pi] (max err < 3e-13, zero CRT calls)
+    inline double RhidenAtan2D(double y, double x)
+    {
+        const double ax = (x < 0.0) ? -x : x;
+        const double ay = (y < 0.0) ? -y : y;
+        if (ax == 0.0 && ay == 0.0)
+            return 0.0;
+        const bool swap = (ay > ax);
+        const double t = swap ? (ax / ay) : (ay / ax);
+        const bool hi = (t > 0.41421356237309504880);
+        const double z = hi ? ((t - 1.0) / (t + 1.0)) : t;
+        const double z2 = z * z;
+        const double z4 = z2 * z2;
+        const double z8 = z4 * z4;
+        const double p01 = kSimdAtanPoly7D[0] + kSimdAtanPoly7D[1] * z2;
+        const double p23 = kSimdAtanPoly7D[2] + kSimdAtanPoly7D[3] * z2;
+        const double p45 = kSimdAtanPoly7D[4] + kSimdAtanPoly7D[5] * z2;
+        const double p67 = kSimdAtanPoly7D[6] + kSimdAtanPoly7D[7] * z2;
+        double a = z * ((p01 + p23 * z4) + (p45 + p67 * z4) * z8);
+        if (hi) a += 0.78539816339744830962;
+        if (swap) a = 1.57079632679489661923 - a;
+        if (x < 0.0) a = 3.14159265358979323846 - a;
+        return (y < 0.0) ? -a : a;
+    }
+
+    inline double RhidenSrgbToLinearD(double c)
+    {
+        if (c <= 0.0) return 0.0;
+        if (c >= 1.0) return 1.0;
+        if (c <= 0.04045) return c * (1.0 / 12.92);
+        const double t = (c + 0.055) * (1.0 / 1.055);
+        const double u = sqrt(t);
+        const double u2 = u * u;
+        const double u4 = u2 * u2;
+        const double u8 = u4 * u4;
+        const double p01 = kSimdS2lPoly9[0] + kSimdS2lPoly9[1] * u;
+        const double p23 = kSimdS2lPoly9[2] + kSimdS2lPoly9[3] * u;
+        const double p45 = kSimdS2lPoly9[4] + kSimdS2lPoly9[5] * u;
+        const double p67 = kSimdS2lPoly9[6] + kSimdS2lPoly9[7] * u;
+        const double p89 = kSimdS2lPoly9[8] + kSimdS2lPoly9[9] * u;
+        const double p   = ((p01 + p23 * u2) + (p45 + p67 * u2) * u4) + p89 * u8;
+        return (t * t) * p;
+    }
+
+    inline double RhidenLinearToSrgbD(double c)
+    {
+        if (c <= 0.0) return 0.0;
+        if (c >= 1.0) return 1.0;
+        if (c <= 0.0031308) return 12.92 * c;
+        const double u = sqrt(sqrt(c));
+        const double u2 = u * u;
+        const double u4 = u2 * u2;
+        const double u8 = u4 * u4;
+        const double p01 = kSimdL2sPoly10[0] + kSimdL2sPoly10[1] * u;
+        const double p23 = kSimdL2sPoly10[2] + kSimdL2sPoly10[3] * u;
+        const double p45 = kSimdL2sPoly10[4] + kSimdL2sPoly10[5] * u;
+        const double p67 = kSimdL2sPoly10[6] + kSimdL2sPoly10[7] * u;
+        const double p89 = kSimdL2sPoly10[8] + kSimdL2sPoly10[9] * u;
+        return ((p01 + p23 * u2) + (p45 + p67 * u2) * u4) + (p89 + kSimdL2sPoly10[10] * u2) * u8;
+    }
+
+    inline double RhidenPqFwdNitsD(double L_nits)
+    {
+        if (L_nits <= 0.0) return kSimdPqFwdZero;
+        if (L_nits >= 10000.0) return 1.0;
+        const double ym = RhidenPowPosD(L_nits * 0.0001, kSimdPqM1);
+        if (L_nits <= 207.06)
+        {
+            const double z  = ym / (1.0 + kSimdPqMobB * ym);
+            const double z2 = z * z;
+            const double z4 = z2 * z2;
+            const double z8 = z4 * z4;
+            const double p01 = kSimdPqFwdMob10[0] + kSimdPqFwdMob10[1] * z;
+            const double p23 = kSimdPqFwdMob10[2] + kSimdPqFwdMob10[3] * z;
+            const double p45 = kSimdPqFwdMob10[4] + kSimdPqFwdMob10[5] * z;
+            const double p67 = kSimdPqFwdMob10[6] + kSimdPqFwdMob10[7] * z;
+            const double p89 = kSimdPqFwdMob10[8] + kSimdPqFwdMob10[9] * z;
+            double p = ((p01 + p23 * z2) + (p45 + p67 * z2) * z4) + (p89 + kSimdPqFwdMob10[10] * z2) * z8;
+            p *= p; p *= p; p *= p; p *= p;
+            return p;
+        }
+        return RhidenPowPosD((kSimdPqC1 + kSimdPqC2 * ym) / (1.0 + kSimdPqC3 * ym), kSimdPqM2);
+    }
+
+    inline double RhidenPqInvNitsD(double v)
+    {
+        if (v <= kSimdPqFwdZero) return 0.0;
+        if (v >= 1.0) return 10000.0;
+        if (v >= 0.08 && v <= 0.5828)
+        {
+            const double v2 = v * v;
+            const double v4 = v2 * v2;
+            const double v8 = v4 * v4;
+            const double p01 = kSimdPqInvHi[0]  + kSimdPqInvHi[1]  * v;
+            const double p23 = kSimdPqInvHi[2]  + kSimdPqInvHi[3]  * v;
+            const double p45 = kSimdPqInvHi[4]  + kSimdPqInvHi[5]  * v;
+            const double p67 = kSimdPqInvHi[6]  + kSimdPqInvHi[7]  * v;
+            const double p89 = kSimdPqInvHi[8]  + kSimdPqInvHi[9]  * v;
+            const double pab = kSimdPqInvHi[10] + kSimdPqInvHi[11] * v;
+            const double p07 = (p01 + p23 * v2) + (p45 + p67 * v2) * v4;
+            const double p8c = (p89 + pab * v2) + kSimdPqInvHi[12] * v4;
+            return p07 + p8c * v8;
+        }
+        if (v >= 0.005 && v < 0.08)
+        {
+            const double v2 = v * v;
+            const double v4 = v2 * v2;
+            const double v8 = v4 * v4;
+            const double p01 = kSimdPqInvLo[0]  + kSimdPqInvLo[1]  * v;
+            const double p23 = kSimdPqInvLo[2]  + kSimdPqInvLo[3]  * v;
+            const double p45 = kSimdPqInvLo[4]  + kSimdPqInvLo[5]  * v;
+            const double p67 = kSimdPqInvLo[6]  + kSimdPqInvLo[7]  * v;
+            const double p89 = kSimdPqInvLo[8]  + kSimdPqInvLo[9]  * v;
+            const double pab = kSimdPqInvLo[10] + kSimdPqInvLo[11] * v;
+            const double p   = ((p01 + p23 * v2) + (p45 + p67 * v2) * v4) + (p89 + pab * v2) * v8;
+            return (p > 0.0) ? p : 0.0;
+        }
+        const double vm = RhidenPowPosD(v, kSimdPqInvM2);
+        const double num = vm - kSimdPqC1;
+        if (num <= 0.0) return 0.0;
+        const double den = kSimdPqC2 - kSimdPqC3 * vm;
+        return 10000.0 * RhidenPowPosD(num / ((den > 1e-12) ? den : 1e-12), kSimdPqInvM1);
+    }
+
+    struct RhidenSrgbU8NitsLutPod
+    {
+        double nits[256];
+        float  lin_f32[256];
+        int    init;
+    };
+    RhidenSrgbU8NitsLutPod g_RhidenSrgbU8NitsLut; // plain .bss POD
+
+    inline void RhidenEnsureSrgbU8Lut()
+    {
+        if (!g_RhidenSrgbU8NitsLut.init)
+        {
+            for (int i = 0; i < 256; ++i)
+            {
+                const double lin = RhidenSrgbToLinearD(static_cast<double>(i) * (1.0 / 255.0));
+                g_RhidenSrgbU8NitsLut.nits[i]    = lin * 203.0;
+                g_RhidenSrgbU8NitsLut.lin_f32[i] = static_cast<float>(lin);
+            }
+            g_RhidenSrgbU8NitsLut.init = 1;
+        }
+    }
+
+    inline const double* RhidenGetSrgbU8NitsLut()
+    {
+        RhidenEnsureSrgbU8Lut();
+        return g_RhidenSrgbU8NitsLut.nits;
+    }
+
+    inline const float* RhidenGetSrgbU8LinF32Lut()
+    {
+        RhidenEnsureSrgbU8Lut();
+        return g_RhidenSrgbU8NitsLut.lin_f32;
+    }
+
+#if IMGUI_RHIDEN_X64_SIMD
+    inline __m128 RhidenSelectPsSse2(__m128 mask, __m128 a, __m128 b)
+    {
+        return _mm_or_ps(_mm_and_ps(mask, a), _mm_andnot_ps(mask, b));
+    }
+
+    inline __m128d RhidenSelectPdSse2(__m128d mask, __m128d a, __m128d b)
+    {
+        return _mm_or_pd(_mm_and_pd(mask, a), _mm_andnot_pd(mask, b));
+    }
+
+    inline __m128d RhidenLog2PosPdSse2(__m128d x)
+    {
+        const __m128i b = _mm_castpd_si128(x);
+        const __m128i adj = _mm_add_epi64(b, _mm_set1_epi64x(0x00095F619980C433LL));
+        const __m128i e64 = _mm_srli_epi64(adj, 52);
+        const __m128i e32 = _mm_sub_epi32(_mm_shuffle_epi32(e64, _MM_SHUFFLE(3, 1, 2, 0)), _mm_set1_epi32(1023));
+        const __m128d ve = _mm_cvtepi32_pd(e32);
+        const __m128i mb = _mm_add_epi64(_mm_and_si128(adj, _mm_set1_epi64x(0x000FFFFFFFFFFFFFLL)), _mm_set1_epi64x(0x3FE6A09E667F3BCDLL));
+        const __m128d m = _mm_castsi128_pd(mb);
+        const __m128d one = _mm_set1_pd(1.0);
+        const __m128d f = _mm_div_pd(_mm_sub_pd(m, one), _mm_add_pd(m, one));
+        const __m128d f2 = _mm_mul_pd(f, f);
+        const __m128d f4 = _mm_mul_pd(f2, f2);
+        const __m128d p01 = _mm_add_pd(one, _mm_mul_pd(_mm_set1_pd(1.0 / 3.0), f2));
+        const __m128d p23 = _mm_add_pd(_mm_set1_pd(1.0 / 5.0), _mm_mul_pd(_mm_set1_pd(1.0 / 7.0), f2));
+        const __m128d p45 = _mm_add_pd(_mm_set1_pd(1.0 / 9.0), _mm_mul_pd(_mm_set1_pd(1.0 / 11.0), f2));
+        const __m128d p03 = _mm_add_pd(p01, _mm_mul_pd(p23, f4));
+        const __m128d p46 = _mm_add_pd(p45, _mm_mul_pd(_mm_set1_pd(1.0 / 13.0), f4));
+        const __m128d p   = _mm_add_pd(p03, _mm_mul_pd(p46, _mm_mul_pd(f4, f4)));
+        return _mm_add_pd(ve, _mm_mul_pd(_mm_mul_pd(_mm_set1_pd(kSimdTwoInvLn2), f), p));
+    }
+
+    inline __m128d RhidenExp2PdSse2(__m128d x)
+    {
+        x = _mm_min_pd(_mm_max_pd(x, _mm_set1_pd(-1022.0)), _mm_set1_pd(1023.0));
+        const __m128i n32 = _mm_cvtpd_epi32(x);
+        const __m128d nf = _mm_cvtepi32_pd(n32);
+        const __m128d u  = _mm_mul_pd(_mm_sub_pd(x, nf), _mm_set1_pd(kSimdLn2));
+        const __m128d u2 = _mm_mul_pd(u, u);
+        const __m128d u4 = _mm_mul_pd(u2, u2);
+        const __m128d u8 = _mm_mul_pd(u4, u4);
+        const __m128d p01 = _mm_add_pd(_mm_set1_pd(1.0), u);
+        const __m128d p23 = _mm_add_pd(_mm_set1_pd(0.5), _mm_mul_pd(_mm_set1_pd(1.0 / 6.0), u));
+        const __m128d p45 = _mm_add_pd(_mm_set1_pd(1.0 / 24.0), _mm_mul_pd(_mm_set1_pd(1.0 / 120.0), u));
+        const __m128d p67 = _mm_add_pd(_mm_set1_pd(1.0 / 720.0), _mm_mul_pd(_mm_set1_pd(1.0 / 5040.0), u));
+        const __m128d p89 = _mm_add_pd(_mm_set1_pd(1.0 / 40320.0), _mm_mul_pd(_mm_set1_pd(1.0 / 362880.0), u));
+        const __m128d p03 = _mm_add_pd(p01, _mm_mul_pd(p23, u2));
+        const __m128d p47 = _mm_add_pd(p45, _mm_mul_pd(p67, u2));
+        const __m128d p8a = _mm_add_pd(p89, _mm_mul_pd(_mm_set1_pd(1.0 / 3628800.0), u2));
+        const __m128d p   = _mm_add_pd(_mm_add_pd(p03, _mm_mul_pd(p47, u4)), _mm_mul_pd(p8a, u8));
+        const __m128i hi32 = _mm_slli_epi32(_mm_add_epi32(n32, _mm_set1_epi32(1023)), 20);
+        const __m128d pow2 = _mm_castsi128_pd(_mm_unpacklo_epi32(_mm_setzero_si128(), hi32));
+        return _mm_mul_pd(p, pow2);
+    }
+
+    // Pure SSE2 FP32 log2 (x > 0, max err 9.5e-7)
+    inline __m128 RhidenLog2PosPsSse2(__m128 x)
+    {
+        const __m128i xi  = _mm_castps_si128(x);
+        const __m128i adj = _mm_add_epi32(xi, _mm_set1_epi32(0x004AFB0D));
+        const __m128  ve  = _mm_cvtepi32_ps(_mm_sub_epi32(_mm_srai_epi32(adj, 23), _mm_set1_epi32(127)));
+        const __m128i mb  = _mm_add_epi32(_mm_and_si128(adj, _mm_set1_epi32(0x007FFFFF)), _mm_set1_epi32(0x3F3504F3));
+        const __m128  m   = _mm_castsi128_ps(mb);
+        const __m128  one = _mm_set1_ps(1.0f);
+        const __m128  f   = _mm_div_ps(_mm_sub_ps(m, one), _mm_add_ps(m, one));
+        const __m128  f2  = _mm_mul_ps(f, f);
+        const __m128  p01 = _mm_add_ps(one, _mm_mul_ps(_mm_set1_ps(1.0f / 3.0f), f2));
+        const __m128  p23 = _mm_add_ps(_mm_set1_ps(1.0f / 5.0f), _mm_mul_ps(_mm_set1_ps(1.0f / 7.0f), f2));
+        const __m128  p   = _mm_add_ps(p01, _mm_mul_ps(p23, _mm_mul_ps(f2, f2)));
+        return _mm_add_ps(ve, _mm_mul_ps(_mm_mul_ps(_mm_set1_ps(2.8853900817779268f), f), p));
+    }
+
+    // Pure SSE2 FP32 exp2 (clamped [-126, 126], max rel err 1.1e-7)
+    inline __m128 RhidenExp2PsSse2(__m128 x)
+    {
+        x = _mm_min_ps(_mm_max_ps(x, _mm_set1_ps(-126.0f)), _mm_set1_ps(126.0f));
+        const __m128i ni = _mm_cvtps_epi32(x);
+        const __m128  nf = _mm_cvtepi32_ps(ni);
+        const __m128  u  = _mm_mul_ps(_mm_sub_ps(x, nf), _mm_set1_ps(0.6931471805599453f));
+        const __m128  u2 = _mm_mul_ps(u, u);
+        const __m128  u4 = _mm_mul_ps(u2, u2);
+        const __m128  p01 = _mm_add_ps(_mm_set1_ps(1.0f), u);
+        const __m128  p23 = _mm_add_ps(_mm_set1_ps(0.5f), _mm_mul_ps(_mm_set1_ps(1.0f / 6.0f), u));
+        const __m128  p45 = _mm_add_ps(_mm_set1_ps(1.0f / 24.0f), _mm_mul_ps(_mm_set1_ps(1.0f / 120.0f), u));
+        const __m128  p03 = _mm_add_ps(p01, _mm_mul_ps(p23, u2));
+        const __m128  p46 = _mm_add_ps(p45, _mm_mul_ps(_mm_set1_ps(1.0f / 720.0f), u2));
+        const __m128  p   = _mm_add_ps(p03, _mm_mul_ps(p46, u4));
+        const __m128  pow2 = _mm_castsi128_ps(_mm_slli_epi32(_mm_add_epi32(ni, _mm_set1_epi32(127)), 23));
+        return _mm_mul_ps(p, pow2);
+    }
+
+    // Pure SSE2 FP32 sRGB -> linear SDR (Estrin deg-7, max err 1.88e-7)
+    inline __m128 RhidenSrgbToLinSdrPsSse2(__m128 c)
+    {
+        c = _mm_min_ps(_mm_max_ps(c, _mm_setzero_ps()), _mm_set1_ps(1.0f));
+        const __m128 lo = _mm_mul_ps(c, _mm_set1_ps(1.0f / 12.92f));
+        const __m128 t  = _mm_mul_ps(_mm_add_ps(c, _mm_set1_ps(0.055f)), _mm_set1_ps(1.0f / 1.055f));
+        const __m128 u  = _mm_sqrt_ps(t);
+        const __m128 u2 = _mm_mul_ps(u, u);
+        const __m128 u4 = _mm_mul_ps(u2, u2);
+        const __m128 p01 = _mm_add_ps(_mm_set1_ps(kSimdS2lF32[0]), _mm_mul_ps(_mm_set1_ps(kSimdS2lF32[1]), u));
+        const __m128 p23 = _mm_add_ps(_mm_set1_ps(kSimdS2lF32[2]), _mm_mul_ps(_mm_set1_ps(kSimdS2lF32[3]), u));
+        const __m128 p45 = _mm_add_ps(_mm_set1_ps(kSimdS2lF32[4]), _mm_mul_ps(_mm_set1_ps(kSimdS2lF32[5]), u));
+        const __m128 p67 = _mm_add_ps(_mm_set1_ps(kSimdS2lF32[6]), _mm_mul_ps(_mm_set1_ps(kSimdS2lF32[7]), u));
+        const __m128 hi  = _mm_mul_ps(_mm_mul_ps(t, t), _mm_add_ps(_mm_add_ps(p01, _mm_mul_ps(p23, u2)), _mm_mul_ps(_mm_add_ps(p45, _mm_mul_ps(p67, u2)), u4)));
+        return RhidenSelectPsSse2(_mm_cmpgt_ps(c, _mm_set1_ps(0.04045f)), hi, lo);
+    }
+
+    // Pure SSE2 FP32 PQ_fwd on normalized SDR LMS (L_norm = L_nits / 203.0f in [0, 1.02], max err 1.15e-6)
+    inline __m128 RhidenPqFwdSdrPsSse2(__m128 lms_norm)
+    {
+        const __m128 x    = _mm_max_ps(_mm_mul_ps(lms_norm, _mm_set1_ps(0.0203f)), _mm_setzero_ps());
+        const __m128 pos  = _mm_cmpgt_ps(x, _mm_setzero_ps());
+        const __m128 xs   = RhidenSelectPsSse2(pos, x, _mm_set1_ps(1.0f));
+        const __m128 ym   = _mm_and_ps(pos, RhidenExp2PsSse2(_mm_mul_ps(_mm_set1_ps(static_cast<float>(kSimdPqM1)), RhidenLog2PosPsSse2(xs))));
+        const __m128 z    = _mm_div_ps(ym, _mm_add_ps(_mm_set1_ps(1.0f), _mm_mul_ps(_mm_set1_ps(kSimdPqMobBSdrF32), ym)));
+        const __m128 z2   = _mm_mul_ps(z, z);
+        const __m128 z4   = _mm_mul_ps(z2, z2);
+        const __m128 p01  = _mm_add_ps(_mm_set1_ps(kSimdPqFwdSdr5F32[0]), _mm_mul_ps(_mm_set1_ps(kSimdPqFwdSdr5F32[1]), z));
+        const __m128 p23  = _mm_add_ps(_mm_set1_ps(kSimdPqFwdSdr5F32[2]), _mm_mul_ps(_mm_set1_ps(kSimdPqFwdSdr5F32[3]), z));
+        const __m128 p45  = _mm_add_ps(_mm_set1_ps(kSimdPqFwdSdr5F32[4]), _mm_mul_ps(_mm_set1_ps(kSimdPqFwdSdr5F32[5]), z));
+        __m128 p = _mm_add_ps(_mm_add_ps(p01, _mm_mul_ps(p23, z2)), _mm_mul_ps(p45, z4));
+        p = _mm_mul_ps(p, p);
+        p = _mm_mul_ps(p, p);
+        p = _mm_mul_ps(p, p);
+        return _mm_mul_ps(p, p);
+    }
+
+    // Pure SSE2 FP32 PQ_inv SDR (v in [0, 0.58276] -> normalized linear LMS / 203.0f, Estrin deg-10)
+    inline __m128 RhidenPqInv10SdrPsSse2(__m128 v)
+    {
+        const __m128 v2 = _mm_mul_ps(v, v);
+        const __m128 v4 = _mm_mul_ps(v2, v2);
+        const __m128 v8 = _mm_mul_ps(v4, v4);
+        const __m128 p01 = _mm_add_ps(_mm_set1_ps(kSimdPqInv10SdrF32[0]), _mm_mul_ps(_mm_set1_ps(kSimdPqInv10SdrF32[1]), v));
+        const __m128 p23 = _mm_add_ps(_mm_set1_ps(kSimdPqInv10SdrF32[2]), _mm_mul_ps(_mm_set1_ps(kSimdPqInv10SdrF32[3]), v));
+        const __m128 p45 = _mm_add_ps(_mm_set1_ps(kSimdPqInv10SdrF32[4]), _mm_mul_ps(_mm_set1_ps(kSimdPqInv10SdrF32[5]), v));
+        const __m128 p67 = _mm_add_ps(_mm_set1_ps(kSimdPqInv10SdrF32[6]), _mm_mul_ps(_mm_set1_ps(kSimdPqInv10SdrF32[7]), v));
+        const __m128 p89 = _mm_add_ps(_mm_set1_ps(kSimdPqInv10SdrF32[8]), _mm_mul_ps(_mm_set1_ps(kSimdPqInv10SdrF32[9]), v));
+        const __m128 p07 = _mm_add_ps(_mm_add_ps(p01, _mm_mul_ps(p23, v2)), _mm_mul_ps(_mm_add_ps(p45, _mm_mul_ps(p67, v2)), v4));
+        const __m128 p8a = _mm_add_ps(p89, _mm_mul_ps(_mm_set1_ps(kSimdPqInv10SdrF32[10]), v2));
+        return _mm_max_ps(_mm_add_ps(p07, _mm_mul_ps(p8a, v8)), _mm_setzero_ps());
+    }
+
+    // Pure SSE2 FP32 linear SDR -> sRGB (Estrin deg-8, max err 1.18e-7)
+    inline __m128 RhidenLinearToSrgbPsSse2(__m128 c)
+    {
+        c = _mm_min_ps(_mm_max_ps(c, _mm_setzero_ps()), _mm_set1_ps(1.0f));
+        const __m128 lo = _mm_mul_ps(c, _mm_set1_ps(12.92f));
+        const __m128 u  = _mm_sqrt_ps(_mm_sqrt_ps(c));
+        const __m128 u2 = _mm_mul_ps(u, u);
+        const __m128 u4 = _mm_mul_ps(u2, u2);
+        const __m128 p01 = _mm_add_ps(_mm_set1_ps(kSimdL2sF32[0]), _mm_mul_ps(_mm_set1_ps(kSimdL2sF32[1]), u));
+        const __m128 p23 = _mm_add_ps(_mm_set1_ps(kSimdL2sF32[2]), _mm_mul_ps(_mm_set1_ps(kSimdL2sF32[3]), u));
+        const __m128 p45 = _mm_add_ps(_mm_set1_ps(kSimdL2sF32[4]), _mm_mul_ps(_mm_set1_ps(kSimdL2sF32[5]), u));
+        const __m128 p67 = _mm_add_ps(_mm_set1_ps(kSimdL2sF32[6]), _mm_mul_ps(_mm_set1_ps(kSimdL2sF32[7]), u));
+        const __m128 p   = _mm_add_ps(_mm_add_ps(_mm_add_ps(p01, _mm_mul_ps(p23, u2)), _mm_mul_ps(_mm_add_ps(p45, _mm_mul_ps(p67, u2)), u4)),
+                                      _mm_mul_ps(_mm_set1_ps(kSimdL2sF32[8]), _mm_mul_ps(u4, u4)));
+        const __m128 use_hi = _mm_cmpgt_ps(c, _mm_set1_ps(0.0031308f));
+        return _mm_min_ps(_mm_max_ps(RhidenSelectPsSse2(use_hi, p, lo), _mm_setzero_ps()), _mm_set1_ps(1.0f));
+    }
+
+    // Pure SSE2 FP32 sincos (Cody-Waite 3-part pi/2, max err 1.13e-7)
+    inline void RhidenSinCosPsSse2(__m128 x, __m128& out_s, __m128& out_c)
+    {
+        const __m128i qi = _mm_cvtps_epi32(_mm_mul_ps(x, _mm_set1_ps(0.63661977236758134308f)));
+        const __m128 qf = _mm_cvtepi32_ps(qi);
+        __m128 r = _mm_sub_ps(x, _mm_mul_ps(qf, _mm_set1_ps(1.570770263671875f)));
+        r = _mm_sub_ps(r, _mm_mul_ps(qf, _mm_set1_ps(2.6062130928039551e-5f)));
+        r = _mm_sub_ps(r, _mm_mul_ps(qf, _mm_set1_ps(9.920935184483008e-10f)));
+        const __m128 r2 = _mm_mul_ps(r, r);
+        const __m128 r4 = _mm_mul_ps(r2, r2);
+        const __m128 s01 = _mm_add_ps(_mm_set1_ps(1.0f), _mm_mul_ps(_mm_set1_ps(-1.6666665673e-1f), r2));
+        const __m128 s23 = _mm_add_ps(_mm_set1_ps(8.3330255002e-3f), _mm_mul_ps(_mm_set1_ps(-1.9807418727e-4f), r2));
+        const __m128 sp  = _mm_mul_ps(r, _mm_add_ps(_mm_add_ps(s01, _mm_mul_ps(s23, r4)), _mm_mul_ps(_mm_set1_ps(2.6019030362e-6f), _mm_mul_ps(r4, r4))));
+        const __m128 c01 = _mm_add_ps(_mm_set1_ps(1.0f), _mm_mul_ps(_mm_set1_ps(-0.5f), r2));
+        const __m128 c23 = _mm_add_ps(_mm_set1_ps(4.1666641831e-2f), _mm_mul_ps(_mm_set1_ps(-1.3887316255e-3f), r2));
+        const __m128 cp  = _mm_add_ps(_mm_add_ps(c01, _mm_mul_ps(c23, r4)), _mm_mul_ps(_mm_set1_ps(2.4433157118e-5f), _mm_mul_ps(r4, r4)));
+        const __m128i swap_m = _mm_cmpeq_epi32(_mm_and_si128(qi, _mm_set1_epi32(1)), _mm_set1_epi32(1));
+        const __m128 swap_f = _mm_castsi128_ps(swap_m);
+        const __m128 s_sign = _mm_castsi128_ps(_mm_slli_epi32(_mm_and_si128(qi, _mm_set1_epi32(2)), 30));
+        const __m128 c_sign = _mm_castsi128_ps(_mm_slli_epi32(_mm_and_si128(_mm_add_epi32(qi, _mm_set1_epi32(1)), _mm_set1_epi32(2)), 30));
+        out_s = _mm_xor_ps(RhidenSelectPsSse2(swap_f, cp, sp), s_sign);
+        out_c = _mm_xor_ps(RhidenSelectPsSse2(swap_f, sp, cp), c_sign);
+    }
+
+    // Pure SSE2 FP32 exp (Estrin deg-6, max rel err 2.15e-7; returns 0 for x <= -87)
+    inline __m128 RhidenExpPsSse2(__m128 x)
+    {
+        const __m128 alive = _mm_cmpgt_ps(x, _mm_set1_ps(-87.0f));
+        x = _mm_min_ps(_mm_max_ps(x, _mm_set1_ps(-87.0f)), _mm_set1_ps(88.0f));
+        const __m128i ni = _mm_cvtps_epi32(_mm_mul_ps(x, _mm_set1_ps(1.4426950408889634f)));
+        const __m128 nf = _mm_cvtepi32_ps(ni);
+        __m128 r = _mm_sub_ps(x, _mm_mul_ps(nf, _mm_set1_ps(0.693145751953125f)));
+        r = _mm_sub_ps(r, _mm_mul_ps(nf, _mm_set1_ps(1.428606765330187e-6f)));
+        const __m128 r2  = _mm_mul_ps(r, r);
+        const __m128 r4  = _mm_mul_ps(r2, r2);
+        const __m128 p01 = _mm_add_ps(_mm_set1_ps(1.0f), r);
+        const __m128 p23 = _mm_add_ps(_mm_set1_ps(0.5f), _mm_mul_ps(_mm_set1_ps(0.16666667f), r));
+        const __m128 p45 = _mm_add_ps(_mm_set1_ps(0.041666668f), _mm_mul_ps(_mm_set1_ps(0.008333334f), r));
+        const __m128 p   = _mm_add_ps(_mm_add_ps(p01, _mm_mul_ps(p23, r2)), _mm_mul_ps(_mm_add_ps(p45, _mm_mul_ps(_mm_set1_ps(0.001388889f), r2)), r4));
+        const __m128 pow2 = _mm_castsi128_ps(_mm_slli_epi32(_mm_add_epi32(ni, _mm_set1_epi32(127)), 23));
+        return _mm_and_ps(alive, _mm_mul_ps(p, pow2));
+    }
+
+    // Inline AVX2+FMA primitives (ONLY called from IMGUI_RHIDEN_AVX2_FN entry points)
+    IMGUI_RHIDEN_AVX2_INLINE void RhidenSinCosPsAvx2(__m256 x, __m256& out_s, __m256& out_c)
+    {
+        const __m256i qi = _mm256_cvtps_epi32(_mm256_mul_ps(x, _mm256_set1_ps(0.63661977236758134308f)));
+        const __m256 qf = _mm256_cvtepi32_ps(qi);
+        __m256 r = _mm256_fnmadd_ps(qf, _mm256_set1_ps(1.570770263671875f), x);
+        r = _mm256_fnmadd_ps(qf, _mm256_set1_ps(2.6062130928039551e-5f), r);
+        r = _mm256_fnmadd_ps(qf, _mm256_set1_ps(9.920935184483008e-10f), r);
+        const __m256 r2  = _mm256_mul_ps(r, r);
+        const __m256 r4  = _mm256_mul_ps(r2, r2);
+        const __m256 s01 = _mm256_fmadd_ps(_mm256_set1_ps(-1.6666665673e-1f), r2, _mm256_set1_ps(1.0f));
+        const __m256 s23 = _mm256_fmadd_ps(_mm256_set1_ps(-1.9807418727e-4f), r2, _mm256_set1_ps(8.3330255002e-3f));
+        const __m256 sp  = _mm256_mul_ps(r, _mm256_fmadd_ps(_mm256_set1_ps(2.6019030362e-6f), _mm256_mul_ps(r4, r4), _mm256_fmadd_ps(s23, r4, s01)));
+        const __m256 c01 = _mm256_fmadd_ps(_mm256_set1_ps(-0.5f), r2, _mm256_set1_ps(1.0f));
+        const __m256 c23 = _mm256_fmadd_ps(_mm256_set1_ps(-1.3887316255e-3f), r2, _mm256_set1_ps(4.1666641831e-2f));
+        const __m256 cp  = _mm256_fmadd_ps(_mm256_set1_ps(2.4433157118e-5f), _mm256_mul_ps(r4, r4), _mm256_fmadd_ps(c23, r4, c01));
+        const __m256 swap_f = _mm256_castsi256_ps(_mm256_cmpeq_epi32(_mm256_and_si256(qi, _mm256_set1_epi32(1)), _mm256_set1_epi32(1)));
+        const __m256 s_sign = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_and_si256(qi, _mm256_set1_epi32(2)), 30));
+        const __m256 c_sign = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_and_si256(_mm256_add_epi32(qi, _mm256_set1_epi32(1)), _mm256_set1_epi32(2)), 30));
+        out_s = _mm256_xor_ps(_mm256_blendv_ps(sp, cp, swap_f), s_sign);
+        out_c = _mm256_xor_ps(_mm256_blendv_ps(cp, sp, swap_f), c_sign);
+    }
+
+    IMGUI_RHIDEN_AVX2_INLINE __m256 RhidenExpPsAvx2(__m256 x)
+    {
+        const __m256 alive = _mm256_cmp_ps(x, _mm256_set1_ps(-87.0f), _CMP_GT_OQ);
+        x = _mm256_min_ps(_mm256_max_ps(x, _mm256_set1_ps(-87.0f)), _mm256_set1_ps(88.0f));
+        const __m256i ni = _mm256_cvtps_epi32(_mm256_mul_ps(x, _mm256_set1_ps(1.4426950408889634f)));
+        const __m256 nf = _mm256_cvtepi32_ps(ni);
+        __m256 r = _mm256_fnmadd_ps(nf, _mm256_set1_ps(0.693145751953125f), x);
+        r = _mm256_fnmadd_ps(nf, _mm256_set1_ps(1.428606765330187e-6f), r);
+        const __m256 r2  = _mm256_mul_ps(r, r);
+        const __m256 r4  = _mm256_mul_ps(r2, r2);
+        const __m256 p01 = _mm256_add_ps(_mm256_set1_ps(1.0f), r);
+        const __m256 p23 = _mm256_fmadd_ps(_mm256_set1_ps(0.16666667f), r, _mm256_set1_ps(0.5f));
+        const __m256 p45 = _mm256_fmadd_ps(_mm256_set1_ps(0.008333334f), r, _mm256_set1_ps(0.041666668f));
+        const __m256 p   = _mm256_fmadd_ps(_mm256_fmadd_ps(_mm256_set1_ps(0.001388889f), r2, p45), r4, _mm256_fmadd_ps(p23, r2, p01));
+        const __m256 pow2 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(ni, _mm256_set1_epi32(127)), 23));
+        return _mm256_and_ps(alive, _mm256_mul_ps(p, pow2));
+    }
+
+    IMGUI_RHIDEN_AVX2_INLINE __m256 RhidenPqInv10SdrPsAvx2(__m256 v)
+    {
+        const __m256 v2  = _mm256_mul_ps(v, v);
+        const __m256 v4  = _mm256_mul_ps(v2, v2);
+        const __m256 v8  = _mm256_mul_ps(v4, v4);
+        const __m256 p01 = _mm256_fmadd_ps(_mm256_set1_ps(kSimdPqInv10SdrF32[1]), v, _mm256_set1_ps(kSimdPqInv10SdrF32[0]));
+        const __m256 p23 = _mm256_fmadd_ps(_mm256_set1_ps(kSimdPqInv10SdrF32[3]), v, _mm256_set1_ps(kSimdPqInv10SdrF32[2]));
+        const __m256 p45 = _mm256_fmadd_ps(_mm256_set1_ps(kSimdPqInv10SdrF32[5]), v, _mm256_set1_ps(kSimdPqInv10SdrF32[4]));
+        const __m256 p67 = _mm256_fmadd_ps(_mm256_set1_ps(kSimdPqInv10SdrF32[7]), v, _mm256_set1_ps(kSimdPqInv10SdrF32[6]));
+        const __m256 p89 = _mm256_fmadd_ps(_mm256_set1_ps(kSimdPqInv10SdrF32[9]), v, _mm256_set1_ps(kSimdPqInv10SdrF32[8]));
+        const __m256 p07 = _mm256_fmadd_ps(_mm256_fmadd_ps(p67, v2, p45), v4, _mm256_fmadd_ps(p23, v2, p01));
+        const __m256 p8a = _mm256_fmadd_ps(_mm256_set1_ps(kSimdPqInv10SdrF32[10]), v2, p89);
+        return _mm256_max_ps(_mm256_fmadd_ps(p8a, v8, p07), _mm256_setzero_ps());
+    }
+
+    IMGUI_RHIDEN_AVX2_INLINE __m256 RhidenLinearToSrgbPsAvx2(__m256 c)
+    {
+        c = _mm256_min_ps(_mm256_max_ps(c, _mm256_setzero_ps()), _mm256_set1_ps(1.0f));
+        const __m256 lo  = _mm256_mul_ps(c, _mm256_set1_ps(12.92f));
+        const __m256 u   = _mm256_sqrt_ps(_mm256_sqrt_ps(c));
+        const __m256 u2  = _mm256_mul_ps(u, u);
+        const __m256 u4  = _mm256_mul_ps(u2, u2);
+        const __m256 p01 = _mm256_fmadd_ps(_mm256_set1_ps(kSimdL2sF32[1]), u, _mm256_set1_ps(kSimdL2sF32[0]));
+        const __m256 p23 = _mm256_fmadd_ps(_mm256_set1_ps(kSimdL2sF32[3]), u, _mm256_set1_ps(kSimdL2sF32[2]));
+        const __m256 p45 = _mm256_fmadd_ps(_mm256_set1_ps(kSimdL2sF32[5]), u, _mm256_set1_ps(kSimdL2sF32[4]));
+        const __m256 p67 = _mm256_fmadd_ps(_mm256_set1_ps(kSimdL2sF32[7]), u, _mm256_set1_ps(kSimdL2sF32[6]));
+        const __m256 p07 = _mm256_fmadd_ps(_mm256_fmadd_ps(p67, u2, p45), u4, _mm256_fmadd_ps(p23, u2, p01));
+        const __m256 p   = _mm256_fmadd_ps(_mm256_set1_ps(kSimdL2sF32[8]), _mm256_mul_ps(u4, u4), p07);
+        const __m256 use_hi = _mm256_cmp_ps(c, _mm256_set1_ps(0.0031308f), _CMP_GT_OQ);
+        return _mm256_min_ps(_mm256_max_ps(_mm256_blendv_ps(lo, p, use_hi), _mm256_setzero_ps()), _mm256_set1_ps(1.0f));
+    }
+
+    IMGUI_RHIDEN_AVX2_INLINE __m256d RhidenPowPosPdAvx2(__m256d v_base, double exp_val)
+    {
+        const __m256d v_one = _mm256_set1_pd(1.0);
+        const __m256i bi  = _mm256_castpd_si256(v_base);
+        const __m256i adj = _mm256_add_epi64(bi, _mm256_set1_epi64x(0x00095F619980C433LL));
+        const __m256i e64 = _mm256_srli_epi64(adj, 52);
+        const __m128i e_lo = _mm256_castsi256_si128(e64);
+        const __m128i e_hi = _mm256_extracti128_si256(e64, 1);
+        const __m128i e32  = _mm_sub_epi32(_mm_castps_si128(_mm_shuffle_ps(_mm_castsi128_ps(e_lo), _mm_castsi128_ps(e_hi), _MM_SHUFFLE(2, 0, 2, 0))), _mm_set1_epi32(1023));
+        const __m256d ve   = _mm256_cvtepi32_pd(e32);
+        const __m256i mb   = _mm256_add_epi64(_mm256_and_si256(adj, _mm256_set1_epi64x(0x000FFFFFFFFFFFFFLL)), _mm256_set1_epi64x(0x3FE6A09E667F3BCDLL));
+        const __m256d vm   = _mm256_castsi256_pd(mb);
+        const __m256d vf   = _mm256_div_pd(_mm256_sub_pd(vm, v_one), _mm256_add_pd(vm, v_one));
+        const __m256d vf2  = _mm256_mul_pd(vf, vf);
+        const __m256d vf4  = _mm256_mul_pd(vf2, vf2);
+        const __m256d l01  = _mm256_fmadd_pd(_mm256_set1_pd(1.0 / 3.0), vf2, v_one);
+        const __m256d l23  = _mm256_fmadd_pd(_mm256_set1_pd(1.0 / 7.0), vf2, _mm256_set1_pd(1.0 / 5.0));
+        const __m256d l45  = _mm256_fmadd_pd(_mm256_set1_pd(1.0 / 11.0), vf2, _mm256_set1_pd(1.0 / 9.0));
+        const __m256d pl   = _mm256_fmadd_pd(_mm256_fmadd_pd(_mm256_set1_pd(1.0 / 13.0), vf4, l45), _mm256_mul_pd(vf4, vf4), _mm256_fmadd_pd(l23, vf4, l01));
+        const __m256d vl2  = _mm256_fmadd_pd(_mm256_mul_pd(_mm256_set1_pd(kSimdTwoInvLn2), vf), pl, ve);
+        __m256d ex = _mm256_mul_pd(_mm256_set1_pd(exp_val), vl2);
+        ex = _mm256_min_pd(_mm256_max_pd(ex, _mm256_set1_pd(-1022.0)), _mm256_set1_pd(1023.0));
+        const __m128i n32 = _mm256_cvtpd_epi32(ex);
+        const __m256d nf  = _mm256_cvtepi32_pd(n32);
+        const __m256d vu  = _mm256_mul_pd(_mm256_sub_pd(ex, nf), _mm256_set1_pd(kSimdLn2));
+        const __m256d vu2 = _mm256_mul_pd(vu, vu);
+        const __m256d vu4 = _mm256_mul_pd(vu2, vu2);
+        const __m256d vu8 = _mm256_mul_pd(vu4, vu4);
+        const __m256d e01 = _mm256_add_pd(v_one, vu);
+        const __m256d e23 = _mm256_fmadd_pd(_mm256_set1_pd(1.0 / 6.0), vu, _mm256_set1_pd(0.5));
+        const __m256d e45 = _mm256_fmadd_pd(_mm256_set1_pd(1.0 / 120.0), vu, _mm256_set1_pd(1.0 / 24.0));
+        const __m256d e67 = _mm256_fmadd_pd(_mm256_set1_pd(1.0 / 5040.0), vu, _mm256_set1_pd(1.0 / 720.0));
+        const __m256d e89 = _mm256_fmadd_pd(_mm256_set1_pd(1.0 / 362880.0), vu, _mm256_set1_pd(1.0 / 40320.0));
+        const __m256d e07 = _mm256_fmadd_pd(_mm256_fmadd_pd(e67, vu2, e45), vu4, _mm256_fmadd_pd(e23, vu2, e01));
+        const __m256d e8a = _mm256_fmadd_pd(_mm256_set1_pd(1.0 / 3628800.0), vu2, e89);
+        const __m256d pe  = _mm256_fmadd_pd(e8a, vu8, e07);
+        const __m128i hi32 = _mm_slli_epi32(_mm_add_epi32(n32, _mm_set1_epi32(1023)), 20);
+        const __m128i zi = _mm_setzero_si128();
+        const __m256d pow2 = _mm256_castsi256_pd(_mm256_inserti128_si256(_mm256_castsi128_si256(_mm_unpacklo_epi32(zi, hi32)), _mm_unpackhi_epi32(zi, hi32), 1));
+        return _mm256_mul_pd(pe, pow2);
+    }
+#endif
+
+    // Inline 3-channel FP64 SIMD helpers (2x SSE2 2-wide Estrin, branchless across full SDR [0, 1], exact ST 2084 black floor)
+    inline void RhidenPqFwd3D(double ql, double qm, double qs, double& lp, double& mp, double& sp)
+    {
+#if IMGUI_RHIDEN_X64_SIMD
+        if (ql >= 0.0 && qm >= 0.0 && qs >= 0.0 && ql <= 207.06 && qm <= 207.06 && qs <= 207.06)
+        {
+            const __m128d vzero = _mm_setzero_pd();
+            const __m128d vone  = _mm_set1_pd(1.0);
+            const __m128d vsc   = _mm_set1_pd(0.0001);
+            const __m128d vm1   = _mm_set1_pd(kSimdPqM1);
+            const __m128d vmb   = _mm_set1_pd(kSimdPqMobB);
+            const __m128d q01   = _mm_set_pd(qm, ql);
+            const __m128d q23   = _mm_set_pd(0.0, qs);
+            const __m128d pos01 = _mm_cmpgt_pd(q01, vzero);
+            const __m128d pos23 = _mm_cmpgt_pd(q23, vzero);
+            const __m128d xs01  = RhidenSelectPdSse2(pos01, _mm_mul_pd(q01, vsc), vone);
+            const __m128d xs23  = RhidenSelectPdSse2(pos23, _mm_mul_pd(q23, vsc), vone);
+            const __m128d ym01  = _mm_and_pd(pos01, RhidenExp2PdSse2(_mm_mul_pd(vm1, RhidenLog2PosPdSse2(xs01))));
+            const __m128d ym23  = _mm_and_pd(pos23, RhidenExp2PdSse2(_mm_mul_pd(vm1, RhidenLog2PosPdSse2(xs23))));
+            const __m128d z01   = _mm_div_pd(ym01, _mm_add_pd(vone, _mm_mul_pd(vmb, ym01)));
+            const __m128d z23   = _mm_div_pd(ym23, _mm_add_pd(vone, _mm_mul_pd(vmb, ym23)));
+
+            auto eval_mob16 = [](__m128d z) -> __m128d
+            {
+                const __m128d z2  = _mm_mul_pd(z, z);
+                const __m128d z4  = _mm_mul_pd(z2, z2);
+                const __m128d z8  = _mm_mul_pd(z4, z4);
+                const __m128d p01 = _mm_add_pd(_mm_set1_pd(kSimdPqFwdMob10[0]), _mm_mul_pd(_mm_set1_pd(kSimdPqFwdMob10[1]), z));
+                const __m128d p23 = _mm_add_pd(_mm_set1_pd(kSimdPqFwdMob10[2]), _mm_mul_pd(_mm_set1_pd(kSimdPqFwdMob10[3]), z));
+                const __m128d p45 = _mm_add_pd(_mm_set1_pd(kSimdPqFwdMob10[4]), _mm_mul_pd(_mm_set1_pd(kSimdPqFwdMob10[5]), z));
+                const __m128d p67 = _mm_add_pd(_mm_set1_pd(kSimdPqFwdMob10[6]), _mm_mul_pd(_mm_set1_pd(kSimdPqFwdMob10[7]), z));
+                const __m128d p89 = _mm_add_pd(_mm_set1_pd(kSimdPqFwdMob10[8]), _mm_mul_pd(_mm_set1_pd(kSimdPqFwdMob10[9]), z));
+                const __m128d p07 = _mm_add_pd(_mm_add_pd(p01, _mm_mul_pd(p23, z2)), _mm_mul_pd(_mm_add_pd(p45, _mm_mul_pd(p67, z2)), z4));
+                const __m128d p8a = _mm_add_pd(p89, _mm_mul_pd(_mm_set1_pd(kSimdPqFwdMob10[10]), z2));
+                __m128d p = _mm_add_pd(p07, _mm_mul_pd(p8a, z8));
+                p = _mm_mul_pd(p, p);
+                p = _mm_mul_pd(p, p);
+                p = _mm_mul_pd(p, p);
+                return _mm_mul_pd(p, p);
+            };
+            const __m128d p01 = eval_mob16(z01);
+            const __m128d p23 = eval_mob16(z23);
+            double out2[2];
+            _mm_storeu_pd(out2, p01);
+            lp = out2[0];
+            mp = out2[1];
+            sp = _mm_cvtsd_f64(p23);
+            return;
+        }
+#endif
+        lp = RhidenPqFwdNitsD(ql);
+        mp = RhidenPqFwdNitsD(qm);
+        sp = RhidenPqFwdNitsD(qs);
+    }
+
+    inline void RhidenPqInv3D(double lp, double mp, double sp, double& ql, double& qm, double& qs)
+    {
+#if IMGUI_RHIDEN_X64_SIMD
+        const double mn = (lp < mp) ? ((lp < sp) ? lp : sp) : ((mp < sp) ? mp : sp);
+        const double mx = (lp > mp) ? ((lp > sp) ? lp : sp) : ((mp > sp) ? mp : sp);
+        if (mn >= 0.005 && mx <= 0.5828)
+        {
+            auto eval_hi = [](__m128d v) -> __m128d
+            {
+                const __m128d v2  = _mm_mul_pd(v, v);
+                const __m128d v4  = _mm_mul_pd(v2, v2);
+                const __m128d v8  = _mm_mul_pd(v4, v4);
+                const __m128d p01 = _mm_add_pd(_mm_set1_pd(kSimdPqInvHi[0]),  _mm_mul_pd(_mm_set1_pd(kSimdPqInvHi[1]),  v));
+                const __m128d p23 = _mm_add_pd(_mm_set1_pd(kSimdPqInvHi[2]),  _mm_mul_pd(_mm_set1_pd(kSimdPqInvHi[3]),  v));
+                const __m128d p45 = _mm_add_pd(_mm_set1_pd(kSimdPqInvHi[4]),  _mm_mul_pd(_mm_set1_pd(kSimdPqInvHi[5]),  v));
+                const __m128d p67 = _mm_add_pd(_mm_set1_pd(kSimdPqInvHi[6]),  _mm_mul_pd(_mm_set1_pd(kSimdPqInvHi[7]),  v));
+                const __m128d p89 = _mm_add_pd(_mm_set1_pd(kSimdPqInvHi[8]),  _mm_mul_pd(_mm_set1_pd(kSimdPqInvHi[9]),  v));
+                const __m128d pab = _mm_add_pd(_mm_set1_pd(kSimdPqInvHi[10]), _mm_mul_pd(_mm_set1_pd(kSimdPqInvHi[11]), v));
+                const __m128d p07 = _mm_add_pd(_mm_add_pd(p01, _mm_mul_pd(p23, v2)), _mm_mul_pd(_mm_add_pd(p45, _mm_mul_pd(p67, v2)), v4));
+                const __m128d p8c = _mm_add_pd(_mm_add_pd(p89, _mm_mul_pd(pab, v2)), _mm_mul_pd(_mm_set1_pd(kSimdPqInvHi[12]), v4));
+                return _mm_add_pd(p07, _mm_mul_pd(p8c, v8));
+            };
+            const __m128d v01 = _mm_set_pd(mp, lp);
+            const __m128d v23 = _mm_set_pd(0.25, sp);
+            __m128d r01 = eval_hi(v01);
+            __m128d r23 = eval_hi(v23);
+            if (mn < 0.08)
+            {
+                auto eval_lo = [](__m128d v) -> __m128d
+                {
+                    const __m128d v2  = _mm_mul_pd(v, v);
+                    const __m128d v4  = _mm_mul_pd(v2, v2);
+                    const __m128d v8  = _mm_mul_pd(v4, v4);
+                    const __m128d p01 = _mm_add_pd(_mm_set1_pd(kSimdPqInvLo[0]),  _mm_mul_pd(_mm_set1_pd(kSimdPqInvLo[1]),  v));
+                    const __m128d p23 = _mm_add_pd(_mm_set1_pd(kSimdPqInvLo[2]),  _mm_mul_pd(_mm_set1_pd(kSimdPqInvLo[3]),  v));
+                    const __m128d p45 = _mm_add_pd(_mm_set1_pd(kSimdPqInvLo[4]),  _mm_mul_pd(_mm_set1_pd(kSimdPqInvLo[5]),  v));
+                    const __m128d p67 = _mm_add_pd(_mm_set1_pd(kSimdPqInvLo[6]),  _mm_mul_pd(_mm_set1_pd(kSimdPqInvLo[7]),  v));
+                    const __m128d p89 = _mm_add_pd(_mm_set1_pd(kSimdPqInvLo[8]),  _mm_mul_pd(_mm_set1_pd(kSimdPqInvLo[9]),  v));
+                    const __m128d pab = _mm_add_pd(_mm_set1_pd(kSimdPqInvLo[10]), _mm_mul_pd(_mm_set1_pd(kSimdPqInvLo[11]), v));
+                    const __m128d p   = _mm_add_pd(_mm_add_pd(_mm_add_pd(p01, _mm_mul_pd(p23, v2)), _mm_mul_pd(_mm_add_pd(p45, _mm_mul_pd(p67, v2)), v4)),
+                                                   _mm_mul_pd(_mm_add_pd(p89, _mm_mul_pd(pab, v2)), v8));
+                    return _mm_max_pd(p, _mm_setzero_pd());
+                };
+                const __m128d v08 = _mm_set1_pd(0.08);
+                r01 = RhidenSelectPdSse2(_mm_cmpge_pd(v01, v08), r01, eval_lo(v01));
+                r23 = RhidenSelectPdSse2(_mm_cmpge_pd(v23, v08), r23, eval_lo(v23));
+            }
+            double out2[2];
+            _mm_storeu_pd(out2, r01);
+            ql = out2[0];
+            qm = out2[1];
+            qs = _mm_cvtsd_f64(r23);
+            return;
+        }
+#endif
+        ql = RhidenPqInvNitsD(lp);
+        qm = RhidenPqInvNitsD(mp);
+        qs = RhidenPqInvNitsD(sp);
+    }
+
+    inline void RhidenSrgb3ToLinNitsD(double r, double g, double b, double y_peak, double& rn, double& gn, double& bn)
+    {
+#if IMGUI_RHIDEN_X64_SIMD
+        const __m128d vzero = _mm_setzero_pd();
+        const __m128d vone  = _mm_set1_pd(1.0);
+        const __m128d vthr  = _mm_set1_pd(0.04045);
+        const __m128d vilo  = _mm_set1_pd(1.0 / 12.92);
+        const __m128d voff  = _mm_set1_pd(0.055);
+        const __m128d vinv  = _mm_set1_pd(1.0 / 1.055);
+        const __m128d vyp   = _mm_set1_pd(y_peak);
+        auto eval2 = [&](__m128d c) -> __m128d
+        {
+            c = _mm_min_pd(_mm_max_pd(c, vzero), vone);
+            const __m128d lo  = _mm_mul_pd(c, vilo);
+            const __m128d t   = _mm_mul_pd(_mm_add_pd(c, voff), vinv);
+            const __m128d u   = _mm_sqrt_pd(t);
+            const __m128d u2  = _mm_mul_pd(u, u);
+            const __m128d u4  = _mm_mul_pd(u2, u2);
+            const __m128d u8  = _mm_mul_pd(u4, u4);
+            const __m128d p01 = _mm_add_pd(_mm_set1_pd(kSimdS2lPoly9[0]), _mm_mul_pd(_mm_set1_pd(kSimdS2lPoly9[1]), u));
+            const __m128d p23 = _mm_add_pd(_mm_set1_pd(kSimdS2lPoly9[2]), _mm_mul_pd(_mm_set1_pd(kSimdS2lPoly9[3]), u));
+            const __m128d p45 = _mm_add_pd(_mm_set1_pd(kSimdS2lPoly9[4]), _mm_mul_pd(_mm_set1_pd(kSimdS2lPoly9[5]), u));
+            const __m128d p67 = _mm_add_pd(_mm_set1_pd(kSimdS2lPoly9[6]), _mm_mul_pd(_mm_set1_pd(kSimdS2lPoly9[7]), u));
+            const __m128d p89 = _mm_add_pd(_mm_set1_pd(kSimdS2lPoly9[8]), _mm_mul_pd(_mm_set1_pd(kSimdS2lPoly9[9]), u));
+            const __m128d p   = _mm_add_pd(_mm_add_pd(_mm_add_pd(p01, _mm_mul_pd(p23, u2)), _mm_mul_pd(_mm_add_pd(p45, _mm_mul_pd(p67, u2)), u4)), _mm_mul_pd(p89, u8));
+            const __m128d hi  = _mm_mul_pd(_mm_mul_pd(t, t), p);
+            const __m128d res = RhidenSelectPdSse2(_mm_cmpge_pd(c, vone), vone, RhidenSelectPdSse2(_mm_cmpgt_pd(c, vthr), hi, lo));
+            return _mm_mul_pd(res, vyp);
+        };
+        const __m128d l01 = eval2(_mm_set_pd(g, r));
+        const __m128d l23 = eval2(_mm_set_pd(0.0, b));
+        double out2[2];
+        _mm_storeu_pd(out2, l01);
+        rn = out2[0];
+        gn = out2[1];
+        bn = _mm_cvtsd_f64(l23);
+        return;
+#else
+        rn = RhidenSrgbToLinearD(r) * y_peak;
+        gn = RhidenSrgbToLinearD(g) * y_peak;
+        bn = RhidenSrgbToLinearD(b) * y_peak;
+#endif
+    }
+
+    inline void RhidenLinNits3ToSrgbD(double rn, double gn, double bn, double inv_y_peak, double& r, double& g, double& b)
+    {
+#if IMGUI_RHIDEN_X64_SIMD
+        const __m128d vzero = _mm_setzero_pd();
+        const __m128d vone  = _mm_set1_pd(1.0);
+        const __m128d vthr  = _mm_set1_pd(0.0031308);
+        const __m128d vlo_k = _mm_set1_pd(12.92);
+        const __m128d vinv  = _mm_set1_pd(inv_y_peak);
+        auto eval2 = [&](__m128d nits) -> __m128d
+        {
+            const __m128d c   = _mm_min_pd(_mm_max_pd(_mm_mul_pd(nits, vinv), vzero), vone);
+            const __m128d lo  = _mm_mul_pd(c, vlo_k);
+            const __m128d u   = _mm_sqrt_pd(_mm_sqrt_pd(c));
+            const __m128d u2  = _mm_mul_pd(u, u);
+            const __m128d u4  = _mm_mul_pd(u2, u2);
+            const __m128d u8  = _mm_mul_pd(u4, u4);
+            const __m128d p01 = _mm_add_pd(_mm_set1_pd(kSimdL2sPoly10[0]), _mm_mul_pd(_mm_set1_pd(kSimdL2sPoly10[1]), u));
+            const __m128d p23 = _mm_add_pd(_mm_set1_pd(kSimdL2sPoly10[2]), _mm_mul_pd(_mm_set1_pd(kSimdL2sPoly10[3]), u));
+            const __m128d p45 = _mm_add_pd(_mm_set1_pd(kSimdL2sPoly10[4]), _mm_mul_pd(_mm_set1_pd(kSimdL2sPoly10[5]), u));
+            const __m128d p67 = _mm_add_pd(_mm_set1_pd(kSimdL2sPoly10[6]), _mm_mul_pd(_mm_set1_pd(kSimdL2sPoly10[7]), u));
+            const __m128d p89 = _mm_add_pd(_mm_set1_pd(kSimdL2sPoly10[8]), _mm_mul_pd(_mm_set1_pd(kSimdL2sPoly10[9]), u));
+            const __m128d p07 = _mm_add_pd(_mm_add_pd(p01, _mm_mul_pd(p23, u2)), _mm_mul_pd(_mm_add_pd(p45, _mm_mul_pd(p67, u2)), u4));
+            const __m128d p8a = _mm_add_pd(p89, _mm_mul_pd(_mm_set1_pd(kSimdL2sPoly10[10]), u2));
+            const __m128d hi  = _mm_add_pd(p07, _mm_mul_pd(p8a, u8));
+            return RhidenSelectPdSse2(_mm_cmpge_pd(c, vone), vone, RhidenSelectPdSse2(_mm_cmpgt_pd(c, vthr), hi, lo));
+        };
+        const __m128d s01 = eval2(_mm_set_pd(gn, rn));
+        const __m128d s23 = eval2(_mm_set_pd(0.0, bn));
+        double out2[2];
+        _mm_storeu_pd(out2, s01);
+        r = out2[0];
+        g = out2[1];
+        b = _mm_cvtsd_f64(s23);
+        return;
+#else
+        r = RhidenLinearToSrgbD(rn * inv_y_peak);
+        g = RhidenLinearToSrgbD(gn * inv_y_peak);
+        b = RhidenLinearToSrgbD(bn * inv_y_peak);
+#endif
+    }
+} // namespace
 
 //-----------------------------------------------------------------------------
 // [SECTION] Fermi Geodesic-Polar Color Space (BT.2100 ICtCp, sRGB / BT.709 203 nits)
@@ -3044,46 +4069,20 @@ namespace
 
     inline double FermiHuntScale(const FermiParamsD& p, double i_val, double sign = 1.0)
     {
-        return (p.gamma_i == 0.0) ? 1.0 : pow((i_val > 0.05 ? i_val : 0.05) / 0.45, sign * p.gamma_i);
+        return (p.gamma_i == 0.0) ? 1.0 : RhidenPowPosD((i_val > 0.05 ? i_val : 0.05) * (1.0 / 0.45), sign * p.gamma_i);
     }
 
-    inline double FermiSrgbToLinear(double c)
-    {
-        if (c <= 0.0) return 0.0;
-        if (c >= 1.0) return 1.0;
-        return (c <= 0.04045) ? (c / 12.92) : pow((c + 0.055) / 1.055, 2.4);
-    }
-
-    inline double FermiLinearToSrgb(double c)
-    {
-        if (c <= 0.0) return 0.0;
-        if (c >= 1.0) return 1.0;
-        return (c <= 0.0031308) ? (12.92 * c) : (1.055 * pow(c, 1.0 / 2.4) - 0.055);
-    }
-
-    inline double FermiPqFwdNits(double L_nits)
-    {
-        const double y = (L_nits > 0.0) ? (L_nits / 10000.0) : 0.0;
-        const double ym = (y > 0.0) ? pow(y, kFermiPqM1) : 0.0;
-        return pow((kFermiPqC1 + kFermiPqC2 * ym) / (1.0 + kFermiPqC3 * ym), kFermiPqM2);
-    }
-
-    inline double FermiPqInvNits(double v)
-    {
-        // Cancellation-free SMPTE ST 2084 inverse: u = v^(1/m2) - 1 = expm1(log(v)/m2); 1 - c1 = c2 - c3 = 21/128
-        if (v <= 0.0) return 0.0;
-        if (v >= 1.0) return 10000.0;
-        const double u = expm1(kFermiPqInvM2 * log(v));
-        const double num = (0.1640625 + u > 0.0) ? (0.1640625 + u) : 0.0;
-        const double den = (0.1640625 - kFermiPqC3 * u > 1e-12) ? (0.1640625 - kFermiPqC3 * u) : 1e-12;
-        return (num > 0.0) ? (10000.0 * pow(num / den, kFermiPqInvM1)) : 0.0;
-    }
+    inline double FermiSrgbToLinear(double c) { return RhidenSrgbToLinearD(c); }
+    inline double FermiLinearToSrgb(double c) { return RhidenLinearToSrgbD(c); }
+    inline double FermiPqFwdNits(double L_nits) { return RhidenPqFwdNitsD(L_nits); }
+    inline double FermiPqInvNits(double v) { return RhidenPqInvNitsD(v); }
 
     inline void LinearSrgbNitsToItp(double r_nits, double g_nits, double b_nits, double& out_i, double& out_ts, double& out_ps)
     {
-        double ql, qm, qs;
+        double ql, qm, qs, lp, mp, sp;
         FermiMat3(kSrgbToLms2100, r_nits, g_nits, b_nits, ql, qm, qs);
-        FermiMat3(kLmspToItp, FermiPqFwdNits(ql > 0.0 ? ql : 0.0), FermiPqFwdNits(qm > 0.0 ? qm : 0.0), FermiPqFwdNits(qs > 0.0 ? qs : 0.0), out_i, out_ts, out_ps);
+        RhidenPqFwd3D(ql > 0.0 ? ql : 0.0, qm > 0.0 ? qm : 0.0, qs > 0.0 ? qs : 0.0, lp, mp, sp);
+        FermiMat3(kLmspToItp, lp, mp, sp, out_i, out_ts, out_ps);
     }
 
     inline void ItpToFermi(double i_val, double ts, double ps, const FermiParamsD& p, double& out_tau, double& out_r, double& out_theta)
@@ -3098,10 +4097,11 @@ namespace
 
     inline bool ItpToLinearSrgbNits(double i_val, double ts, double ps, double& out_r, double& out_g, double& out_b)
     {
-        double lp, mp, sp;
+        double lp, mp, sp, ql, qm, qs;
         FermiMat3(kItpToLmsp, i_val, ts, ps, lp, mp, sp);
         const bool lmsp_ok = (FermiMin3(lp, mp, sp) >= 0.0) && (FermiMax3(lp, mp, sp) <= 1.0);
-        FermiMat3(kLms2100ToSrgb, FermiPqInvNits(lp), FermiPqInvNits(mp), FermiPqInvNits(sp), out_r, out_g, out_b);
+        RhidenPqInv3D(lp, mp, sp, ql, qm, qs);
+        FermiMat3(kLms2100ToSrgb, ql, qm, qs, out_r, out_g, out_b);
         return lmsp_ok;
     }
 
@@ -3143,15 +4143,27 @@ namespace
         if (!FermiContainsSrgbNits(r0, g0, b0, FermiTol(FermiMax3(r0, g0, b0), 0.002)))
             return 0.0;
 
+        const double r_scale = p.alpha_c * inv_si;
+        const double c_scale = p.inv_ac * kFermiInvKItp;
+        const double ts_u = (cth - p.shear * sth) * p.inv_beta;
+        const double dl_c = kItpToLmsp[0][1] * ts_u + kItpToLmsp[0][2] * sth;
+        const double dm_c = kItpToLmsp[1][1] * ts_u + kItpToLmsp[1][2] * sth;
+        const double ds_c = kItpToLmsp[2][1] * ts_u + kItpToLmsp[2][2] * sth;
+
         auto eval_rgb = [&](double r, double& er, double& eg, double& eb) -> bool
         {
-            const double c = (sinh(p.alpha_c * r * inv_si) * p.inv_ac) * kFermiInvKItp;
-            const double tp = c * cth, pp = c * sth;
-            if (!ItpToLinearSrgbNits(i_val, (tp - p.shear * pp) * p.inv_beta, pp, er, eg, eb))
+            const double c = sinh(r_scale * r) * c_scale;
+            const double lp = i_val + c * dl_c;
+            const double mp = i_val + c * dm_c;
+            const double sp = i_val + c * ds_c;
+            if (lp < 0.0 || mp < 0.0 || sp < 0.0 || lp > 0.583 || mp > 0.583 || sp > 0.583)
             {
                 er = eg = eb = 0.0;
                 return false;
             }
+            double ql, qm, qs;
+            RhidenPqInv3D(lp, mp, sp, ql, qm, qs);
+            FermiMat3(kLms2100ToSrgb, ql, qm, qs, er, eg, eb);
             return true;
         };
         auto is_strict = [](double er, double eg, double eb) -> bool
@@ -3576,13 +4588,28 @@ const ImVec4* ImGui::ColorFermiHueBarTableEx(float sr, int* out_steps)
 
 void ImGui::ColorConvertRGBtoFermiEx(float r, float g, float b, float sr, float& out_h, float& out_u, float& out_v)
 {
+    struct RgbToFermiCacheEntry { ImU32 rk, gk, bk, sk; float h, u, v; int valid; };
+    struct RgbToFermiCachePod   { RgbToFermiCacheEntry slots[4]; int next; };
+    static RgbToFermiCachePod s_cache; // plain .bss POD
+    ImU32 rk = 0, gk = 0, bk = 0, sk = 0;
+    const float rc = (r == 0.0f) ? 0.0f : r, gc = (g == 0.0f) ? 0.0f : g, bc = (b == 0.0f) ? 0.0f : b, sc = (sr == 0.0f) ? 0.0f : sr;
+    memcpy(&rk, &rc, 4); memcpy(&gk, &gc, 4); memcpy(&bk, &bc, 4); memcpy(&sk, &sc, 4);
+    for (int i = 0; i < 4; ++i)
+    {
+        const RgbToFermiCacheEntry& e = s_cache.slots[i];
+        if (e.valid && e.rk == rk && e.gk == gk && e.bk == bk && e.sk == sk)
+        {
+            out_h = e.h; out_u = e.u; out_v = e.v;
+            return;
+        }
+    }
+
     const bool use_atlas = (sr <= 0.0f || sr >= 1.0f);
     const FermiParamsD p = FermiForSurround(static_cast<double>(sr));
     const double tau_max = use_atlas ? GetFermiAtlasForSurround(sr).tau_max : (kFermiKItp * p.k_i * FermiPqFwdNits(kFermiYPeak));
-    double tau, rad, theta;
-    LinearSrgbNitsToFermi(FermiSrgbToLinear(static_cast<double>(r)) * kFermiYPeak,
-                          FermiSrgbToLinear(static_cast<double>(g)) * kFermiYPeak,
-                          FermiSrgbToLinear(static_cast<double>(b)) * kFermiYPeak, p, tau, rad, theta);
+    double rn, gn, bn, tau, rad, theta;
+    RhidenSrgb3ToLinNitsD(static_cast<double>(r), static_cast<double>(g), static_cast<double>(b), kFermiYPeak, rn, gn, bn);
+    LinearSrgbNitsToFermi(rn, gn, bn, p, tau, rad, theta);
     double u = 0.0;
     if (rad > 1e-4 && tau > 1e-4 && tau < tau_max - 1e-4)
     {
@@ -3592,6 +4619,11 @@ void ImGui::ColorConvertRGBtoFermiEx(float r, float g, float b, float sr, float&
     out_h = static_cast<float>(theta / kFermiTwoPi);
     out_u = static_cast<float>(FermiClamp(u, 0.0, 1.0));
     out_v = static_cast<float>(FermiClamp(tau / tau_max, 0.0, 1.0));
+
+    RgbToFermiCacheEntry& dst = s_cache.slots[s_cache.next & 3];
+    s_cache.next = (s_cache.next + 1) & 3;
+    dst.rk = rk; dst.gk = gk; dst.bk = bk; dst.sk = sk;
+    dst.h = out_h; dst.u = out_u; dst.v = out_v; dst.valid = 1;
 }
 
 void ImGui::ColorConvertFermitoRGBEx(float h, float u, float v, float sr, float& out_r, float& out_g, float& out_b)
@@ -3603,11 +4635,12 @@ void ImGui::ColorConvertFermitoRGBEx(float h, float u, float v, float sr, float&
     const double uc = FermiClamp(static_cast<double>(u), 0.0, 1.0);
     const double tau = vc * tau_max, theta = FermiWrap01(static_cast<double>(h)) * kFermiTwoPi;
     const double rm = (uc > 0.0 && tau > 1e-4 && tau < tau_max - 1e-4) ? FermiShootRMaxExactSdr(tau, theta, p) : 0.0;
-    double r_nits, g_nits, b_nits;
+    double r_nits, g_nits, b_nits, sr_r, sr_g, sr_b;
     FermiToLinearSrgbNits(tau, uc * rm, theta, p, r_nits, g_nits, b_nits);
-    out_r = static_cast<float>(FermiLinearToSrgb(r_nits / kFermiYPeak));
-    out_g = static_cast<float>(FermiLinearToSrgb(g_nits / kFermiYPeak));
-    out_b = static_cast<float>(FermiLinearToSrgb(b_nits / kFermiYPeak));
+    RhidenLinNits3ToSrgbD(r_nits, g_nits, b_nits, 1.0 / kFermiYPeak, sr_r, sr_g, sr_b);
+    out_r = static_cast<float>(sr_r);
+    out_g = static_cast<float>(sr_g);
+    out_b = static_cast<float>(sr_b);
 }
 
 float ImGui::ColorFermiChartRho(float tau, float s, float sr, int proj_mode)
@@ -3775,6 +4808,10 @@ namespace
     inline RhidenParamsD RhidenParamsForSurround(double sr)
     {
         const double s = RhidenClamp(sr, 0.0, 1.0);
+        if (s >= 1.0 - 1e-12)
+            return { kRhidenAlphaC1, kRhidenAlphaH1, kRhidenKI1, kRhidenBeta1, kRhidenShear1, kRhidenGammaI1 };
+        if (s <= 1e-12)
+            return { kRhidenAlphaC0, kRhidenAlphaH0, kRhidenKI0, kRhidenBeta0, kRhidenShear0, kRhidenGammaI0 };
         RhidenParamsD p;
         // Geometric scale interpolation for positive multiplicative scales; linear for signed zero-crossing params
         p.alpha_c = pow(kRhidenAlphaC0, 1.0 - s) * pow(kRhidenAlphaC1, s);
@@ -3791,41 +4828,13 @@ namespace
         if (gamma_i == 0.0)
             return 1.0;
         const double Ic = RhidenClamp(I, 0.0, 1.0);
-        return pow((Ic * Ic + kRhidenHuntI0Sq) / kRhidenHuntRefSq, 0.5 * gamma_i);
+        return RhidenPowPosD((Ic * Ic + kRhidenHuntI0Sq) * (1.0 / kRhidenHuntRefSq), 0.5 * gamma_i);
     }
 
-    inline double RhidenSrgbToLinear(double c)
-    {
-        if (c <= 0.0) return 0.0;
-        if (c >= 1.0) return 1.0;
-        if (c <= 0.04045) return c / 12.92;
-        return pow((c + 0.055) / 1.055, 2.4);
-    }
-
-    inline double RhidenLinearToSrgb(double c)
-    {
-        if (c <= 0.0) return 0.0;
-        if (c >= 1.0) return 1.0;
-        if (c <= 0.0031308) return 12.92 * c;
-        return 1.055 * pow(c, 1.0 / 2.4) - 0.055;
-    }
-
-    inline double RhidenPqFwdNits(double L_nits)
-    {
-        const double y = (L_nits > 0.0) ? (L_nits / 10000.0) : 0.0;
-        const double ym = pow(y, kRhidenPqM1);
-        return pow((kRhidenPqC1 + kRhidenPqC2 * ym) / (1.0 + kRhidenPqC3 * ym), kRhidenPqM2);
-    }
-
-    inline double RhidenPqInvNits(double v)
-    {
-        if (v <= 0.0) return 0.0;
-        if (v >= 1.0) return 10000.0;
-        const double vm = pow(v, 1.0 / kRhidenPqM2);
-        const double num = (vm > kRhidenPqC1) ? (vm - kRhidenPqC1) : 0.0;
-        const double den = kRhidenPqC2 - kRhidenPqC3 * vm;
-        return 10000.0 * pow(num / ((den > 1e-12) ? den : 1e-12), 1.0 / kRhidenPqM1);
-    }
+    inline double RhidenSrgbToLinear(double c) { return RhidenSrgbToLinearD(c); }
+    inline double RhidenLinearToSrgb(double c) { return RhidenLinearToSrgbD(c); }
+    inline double RhidenPqFwdNits(double L_nits) { return RhidenPqFwdNitsD(L_nits); }
+    inline double RhidenPqInvNits(double v) { return RhidenPqInvNitsD(v); }
 
     inline void RhidenLinearSrgbNitsToItpUnit(double r_nits, double g_nits, double b_nits, double out_u[3])
     {
@@ -3835,9 +4844,8 @@ namespace
         if (ql < 0.0) ql = 0.0;
         if (qm < 0.0) qm = 0.0;
         if (qs < 0.0) qs = 0.0;
-        const double lp = RhidenPqFwdNits(ql);
-        const double mp = RhidenPqFwdNits(qm);
-        const double sp = RhidenPqFwdNits(qs);
+        double lp, mp, sp;
+        RhidenPqFwd3D(ql, qm, qs, lp, mp, sp);
         out_u[0] = kRhidenLmspToItp[0][0] * lp + kRhidenLmspToItp[0][1] * mp + kRhidenLmspToItp[0][2] * sp;
         out_u[1] = kRhidenLmspToItp[1][0] * lp + kRhidenLmspToItp[1][1] * mp + kRhidenLmspToItp[1][2] * sp;
         out_u[2] = kRhidenLmspToItp[2][0] * lp + kRhidenLmspToItp[2][1] * mp + kRhidenLmspToItp[2][2] * sp;
@@ -3851,9 +4859,8 @@ namespace
         const double lp = kRhidenItpToLmsp[0][0] * I + kRhidenItpToLmsp[0][1] * u1 + kRhidenItpToLmsp[0][2] * u2;
         const double mp = kRhidenItpToLmsp[1][0] * I + kRhidenItpToLmsp[1][1] * u1 + kRhidenItpToLmsp[1][2] * u2;
         const double sp = kRhidenItpToLmsp[2][0] * I + kRhidenItpToLmsp[2][1] * u1 + kRhidenItpToLmsp[2][2] * u2;
-        const double ql = RhidenPqInvNits(lp);
-        const double qm = RhidenPqInvNits(mp);
-        const double qs = RhidenPqInvNits(sp);
+        double ql, qm, qs;
+        RhidenPqInv3D(lp, mp, sp, ql, qm, qs);
         out_r = kRhidenLms2100ToSrgb[0][0] * ql + kRhidenLms2100ToSrgb[0][1] * qm + kRhidenLms2100ToSrgb[0][2] * qs;
         out_g = kRhidenLms2100ToSrgb[1][0] * ql + kRhidenLms2100ToSrgb[1][1] * qm + kRhidenLms2100ToSrgb[1][2] * qs;
         out_b = kRhidenLms2100ToSrgb[2][0] * ql + kRhidenLms2100ToSrgb[2][1] * qm + kRhidenLms2100ToSrgb[2][2] * qs;
@@ -3864,11 +4871,11 @@ namespace
         const double I  = RhidenClamp(u[0], 0.0, 1.0);
         const double tp = p.beta * u[1] + p.shear * u[2];
         const double pp = u[2];
-        const double s  = kRhidenKItp * hypot(tp, pp);
+        const double s  = kRhidenKItp * sqrt(tp * tp + pp * pp);
         const double si = RhidenHuntScale(I, p.gamma_i);
         out_tau = p.k_i * kRhidenKItp * I;
-        out_r   = (si / p.alpha_c) * asinh(p.alpha_c * s);
-        double th = atan2(pp, tp);
+        out_r   = (si / p.alpha_c) * RhidenAsinhPosD(p.alpha_c * s);
+        double th = RhidenAtan2D(pp, tp);
         if (th < 0.0) th += kRhidenTwoPi;
         out_theta = th;
     }
@@ -3879,9 +4886,11 @@ namespace
         const double si    = RhidenHuntScale(I, p.gamma_i);
         const double r_pos = (r > 0.0) ? r : 0.0;
         const double arg   = RhidenClamp(p.alpha_c * r_pos / ((si > 1e-12) ? si : 1e-12), 0.0, kRhidenSinhClamp);
-        const double s     = (sinh(arg) / p.alpha_c) / kRhidenKItp;
-        const double tp    = s * cos(theta);
-        const double pp    = s * sin(theta);
+        const double s     = (RhidenSinhPosD(arg) / p.alpha_c) * (1.0 / kRhidenKItp);
+        double sth, cth;
+        RhidenSinCosD(theta, sth, cth);
+        const double tp    = s * cth;
+        const double pp    = s * sth;
         out_u[0] = I;
         out_u[1] = (tp - p.shear * pp) / p.beta;
         out_u[2] = pp;
@@ -3970,8 +4979,8 @@ namespace
         const double inv_h = 1.0 / (s2 * (1.0 + ah2 * s2));
 
         const double A       = (dot_sd * dot_sd) * inv_c + (cross_sd * cross_sd) * inv_h;
-        const double base_I  = (I * I + kRhidenHuntI0Sq) / kRhidenHuntRefSq;
-        const double si2     = (p.gamma_i == 0.0) ? 1.0 : pow(base_I, p.gamma_i);
+        const double base_I  = (I * I + kRhidenHuntI0Sq) * (1.0 / kRhidenHuntRefSq);
+        const double si2     = (p.gamma_i == 0.0) ? 1.0 : RhidenPowPosD(base_I, p.gamma_i);
         const double dsi2_dI = (p.gamma_i == 0.0) ? 0.0 : (p.gamma_i * si2 * (2.0 * I) / (I * I + kRhidenHuntI0Sq));
         const double ds2     = (p.k_i * dI) * (p.k_i * dI) + si2 * A;
 
@@ -4179,8 +5188,9 @@ namespace
         {
             if (tau <= 0.0 || tau >= tau_max)
                 return 0.0;
-            double th = fmod(theta, kRhidenTwoPi);
+            double th = theta - kRhidenTwoPi * floor(theta * (1.0 / kRhidenTwoPi));
             if (th < 0.0) th += kRhidenTwoPi;
+            if (th >= kRhidenTwoPi) th = 0.0;
 
             int lo = 0, hi = kNTau - 1;
             while (lo + 1 < hi)
@@ -4211,41 +5221,131 @@ namespace
 
     inline const RhidenBoundaryAtlas& GetRhidenAtlasForSurround(double sr)
     {
-        const double s = RhidenClamp(sr, 0.0, 1.0);
-        if (fabs(s - 1.0) < 1e-6)
+        if (sr >= 1.0 - 1e-6)
         {
             static RhidenBoundaryAtlas atlas_sr1;
             if (atlas_sr1.sr < 0.0)
                 atlas_sr1.Build(1.0);
             return atlas_sr1;
         }
-        if (fabs(s) < 1e-6)
+        if (sr <= 1e-6)
         {
             static RhidenBoundaryAtlas atlas_sr0;
             if (atlas_sr0.sr < 0.0)
                 atlas_sr0.Build(0.0);
             return atlas_sr0;
         }
+        const double s = RhidenClamp(sr, 0.0, 1.0);
         static RhidenBoundaryAtlas atlas_custom;
         if (fabs(atlas_custom.sr - s) > 1e-5)
             atlas_custom.Build(s);
         return atlas_custom;
     }
 
-    // Fast constant-(I, theta) Gnomonic ray boundary shoot: hoists (I, dl, dm, ds) out of the loop,
-    // skips pow() when LMS' is out of [0,1], brackets tightly around r_lut hint, and bisects directly in s.
+    // Fast constant-(I, theta) Gnomonic ray boundary shoot:
+    // On x64, evaluates 4 probe points in parallel with pure SSE2 PQ_inv10 (5-ary subdivision: 3 evals from LUT hint vs 6-18 scalar FP64 bisections).
     inline double RhidenShootSExact(double I, double dl_per_s, double dm_per_s, double ds_per_s, double s_hi, double s_hint, double tol)
     {
+#if IMGUI_RHIDEN_X64_SIMD
+        const __m128 vI   = _mm_set1_ps(static_cast<float>(I));
+        const __m128 vdl  = _mm_set1_ps(static_cast<float>(dl_per_s));
+        const __m128 vdm  = _mm_set1_ps(static_cast<float>(dm_per_s));
+        const __m128 vds  = _mm_set1_ps(static_cast<float>(ds_per_s));
+        const __m128 v0   = _mm_setzero_ps();
+        const __m128 vpqm = _mm_set1_ps(0.58276f);
+        const __m128 vr0  = _mm_set1_ps(static_cast<float>(kRhidenLms2100ToSrgb[0][0]));
+        const __m128 vr1  = _mm_set1_ps(static_cast<float>(kRhidenLms2100ToSrgb[0][1]));
+        const __m128 vr2  = _mm_set1_ps(static_cast<float>(kRhidenLms2100ToSrgb[0][2]));
+        const __m128 vg0  = _mm_set1_ps(static_cast<float>(kRhidenLms2100ToSrgb[1][0]));
+        const __m128 vg1  = _mm_set1_ps(static_cast<float>(kRhidenLms2100ToSrgb[1][1]));
+        const __m128 vg2  = _mm_set1_ps(static_cast<float>(kRhidenLms2100ToSrgb[1][2]));
+        const __m128 vb0  = _mm_set1_ps(static_cast<float>(kRhidenLms2100ToSrgb[2][0]));
+        const __m128 vb1  = _mm_set1_ps(static_cast<float>(kRhidenLms2100ToSrgb[2][1]));
+        const __m128 vb2  = _mm_set1_ps(static_cast<float>(kRhidenLms2100ToSrgb[2][2]));
+        const float tol_norm = static_cast<float>(tol / kRhidenYPeak);
+        const __m128 v_lo = _mm_set1_ps(-tol_norm);
+        const __m128 v_hi = _mm_set1_ps(1.0f + tol_norm);
+
+        auto eval4 = [&](__m128 vs) -> int
+        {
+            const __m128 lp = _mm_add_ps(vI, _mm_mul_ps(vs, vdl));
+            const __m128 mp = _mm_add_ps(vI, _mm_mul_ps(vs, vdm));
+            const __m128 sp = _mm_add_ps(vI, _mm_mul_ps(vs, vds));
+            const __m128 mn_l = _mm_min_ps(lp, _mm_min_ps(mp, sp));
+            const __m128 mx_l = _mm_max_ps(lp, _mm_max_ps(mp, sp));
+            const __m128 lmsp_ok = _mm_and_ps(_mm_cmpge_ps(mn_l, v0), _mm_cmple_ps(mx_l, vpqm));
+            if (_mm_movemask_ps(lmsp_ok) == 0)
+                return 0;
+            const __m128 ql = RhidenPqInv10SdrPsSse2(_mm_min_ps(_mm_max_ps(lp, v0), vpqm));
+            const __m128 qm = RhidenPqInv10SdrPsSse2(_mm_min_ps(_mm_max_ps(mp, v0), vpqm));
+            const __m128 qs = RhidenPqInv10SdrPsSse2(_mm_min_ps(_mm_max_ps(sp, v0), vpqm));
+            const __m128 rn = _mm_add_ps(_mm_add_ps(_mm_mul_ps(vr0, ql), _mm_mul_ps(vr1, qm)), _mm_mul_ps(vr2, qs));
+            const __m128 gn = _mm_add_ps(_mm_add_ps(_mm_mul_ps(vg0, ql), _mm_mul_ps(vg1, qm)), _mm_mul_ps(vg2, qs));
+            const __m128 bn = _mm_add_ps(_mm_add_ps(_mm_mul_ps(vb0, ql), _mm_mul_ps(vb1, qm)), _mm_mul_ps(vb2, qs));
+            const __m128 mn_c = _mm_min_ps(rn, _mm_min_ps(gn, bn));
+            const __m128 mx_c = _mm_max_ps(rn, _mm_max_ps(gn, bn));
+            const __m128 ok = _mm_and_ps(lmsp_ok, _mm_and_ps(_mm_cmpge_ps(mn_c, v_lo), _mm_cmple_ps(mx_c, v_hi)));
+            return _mm_movemask_ps(ok);
+        };
+
+        double lo = 0.0;
+        double hi = s_hi;
+        if (s_hint > 1e-6 && s_hint < s_hi)
+        {
+            const double p0 = s_hint * 0.94;
+            const double p1 = s_hint * 0.985;
+            const double p2 = s_hint;
+            const double p3 = (s_hint * 1.015 < s_hi) ? (s_hint * 1.015) : s_hi;
+            const int m = eval4(_mm_set_ps(static_cast<float>(p3), static_cast<float>(p2), static_cast<float>(p1), static_cast<float>(p0)));
+            if (m & 8)
+            {
+                lo = p3;
+                if (lo < s_hi)
+                {
+                    const double w0 = (s_hint * 1.06 < s_hi) ? (s_hint * 1.06) : s_hi;
+                    const double w1 = (s_hint * 1.14 < s_hi) ? (s_hint * 1.14) : s_hi;
+                    const double w2 = (s_hint * 1.28 < s_hi) ? (s_hint * 1.28) : s_hi;
+                    const double w3 = (s_hint * 1.60 < s_hi) ? (s_hint * 1.60) : s_hi;
+                    const int mw = eval4(_mm_set_ps(static_cast<float>(w3), static_cast<float>(w2), static_cast<float>(w1), static_cast<float>(w0)));
+                    if (mw & 8)      { lo = w3; }
+                    else if (mw & 4) { lo = w2; hi = w3; }
+                    else if (mw & 2) { lo = w1; hi = w2; }
+                    else if (mw & 1) { lo = w0; hi = w1; }
+                    else             { hi = w0; }
+                }
+            }
+            else if (m & 4) { lo = p2; hi = p3; }
+            else if (m & 2) { lo = p1; hi = p2; }
+            else if (m & 1) { lo = p0; hi = p1; }
+            else            { hi = p0; }
+        }
+        for (int pass = 0; pass < 6; ++pass)
+        {
+            if ((hi - lo) <= 0.0008 * (hi + 1e-6))
+                break;
+            const double d  = 0.2 * (hi - lo);
+            const double q1 = lo + d;
+            const double q2 = lo + 2.0 * d;
+            const double q3 = lo + 3.0 * d;
+            const double q4 = lo + 4.0 * d;
+            const int m = eval4(_mm_set_ps(static_cast<float>(q4), static_cast<float>(q3), static_cast<float>(q2), static_cast<float>(q1)));
+            if (m & 8)      { lo = q4; }
+            else if (m & 4) { lo = q3; hi = q4; }
+            else if (m & 2) { lo = q2; hi = q3; }
+            else if (m & 1) { lo = q1; hi = q2; }
+            else            { hi = q1; }
+        }
+        return lo;
+#else
         auto in_gamut_s = [&](double s) -> bool
         {
             const double lp = I + s * dl_per_s;
             const double mp = I + s * dm_per_s;
             const double sp = I + s * ds_per_s;
-            if (lp < 0.0 || mp < 0.0 || sp < 0.0 || lp > 1.0 || mp > 1.0 || sp > 1.0)
+            if (lp < 0.0 || mp < 0.0 || sp < 0.0 || lp > 0.583 || mp > 0.583 || sp > 0.583)
                 return false;
-            const double ql = RhidenPqInvNits(lp);
-            const double qm = RhidenPqInvNits(mp);
-            const double qs = RhidenPqInvNits(sp);
+            double ql, qm, qs;
+            RhidenPqInv3D(lp, mp, sp, ql, qm, qs);
             const double rn = kRhidenLms2100ToSrgb[0][0] * ql + kRhidenLms2100ToSrgb[0][1] * qm + kRhidenLms2100ToSrgb[0][2] * qs;
             const double gn = kRhidenLms2100ToSrgb[1][0] * ql + kRhidenLms2100ToSrgb[1][1] * qm + kRhidenLms2100ToSrgb[1][2] * qs;
             const double bn = kRhidenLms2100ToSrgb[2][0] * ql + kRhidenLms2100ToSrgb[2][1] * qm + kRhidenLms2100ToSrgb[2][2] * qs;
@@ -4260,40 +5360,59 @@ namespace
             if (in_gamut_s(s_hint))
             {
                 lo = s_hint;
-                const double hi_tight = (s_hint * 1.03 < s_hi) ? (s_hint * 1.03) : s_hi;
+                const double hi_tight = (s_hint * 1.015 < s_hi) ? (s_hint * 1.015) : s_hi;
                 if (!in_gamut_s(hi_tight))
                 {
                     hi = hi_tight;
-                    n_bisect = 5; // 3% / 32 < 0.1% margin
+                    n_bisect = 4; // 1.5% / 16 < 0.094% margin
                 }
                 else
                 {
                     lo = hi_tight;
-                    const double hi_med = (s_hint * 1.18 < s_hi) ? (s_hint * 1.18) : s_hi;
+                    const double hi_med = (s_hint * 1.08 < s_hi) ? (s_hint * 1.08) : s_hi;
                     if (hi_med < hi && !in_gamut_s(hi_med))
                     {
                         hi = hi_med;
-                        n_bisect = 8;
+                        n_bisect = 6;
                     }
                     else
                     {
-                        n_bisect = 11;
+                        const double hi_wide = (s_hint * 1.25 < s_hi) ? (s_hint * 1.25) : s_hi;
+                        if (hi_wide < hi && !in_gamut_s(hi_wide))
+                        {
+                            hi = hi_wide;
+                            n_bisect = 8;
+                        }
+                        else
+                        {
+                            n_bisect = 11;
+                        }
                     }
                 }
             }
             else
             {
                 hi = s_hint;
-                const double lo_tight = s_hint * 0.96;
+                const double lo_tight = s_hint * 0.985;
                 if (in_gamut_s(lo_tight))
                 {
                     lo = lo_tight;
-                    n_bisect = 6; // 4% / 64 < 0.07%
+                    n_bisect = 4; // 1.5% / 16 < 0.094%
                 }
                 else
                 {
                     hi = lo_tight;
-                    n_bisect = 12;
+                    const double lo_med = s_hint * 0.94;
+                    if (in_gamut_s(lo_med))
+                    {
+                        lo = lo_med;
+                        n_bisect = 6;
+                    }
+                    else
+                    {
+                        hi = lo_med;
+                        n_bisect = 12;
+                    }
                 }
             }
         }
@@ -4306,6 +5425,7 @@ namespace
                 hi = mid;
         }
         return lo;
+#endif
     }
 
     // Fast Gnomonic (I, T', P') -> contained linear sRGB nits:
@@ -4341,10 +5461,11 @@ namespace
 
         const double si = RhidenHuntScale(I_cl, at.params.gamma_i);
         const double si_safe = (si > 1e-12) ? si : 1e-12;
-        double th = atan2(pp, tp);
+        const double inv_ac = 1.0 / at.params.alpha_c;
+        double th = RhidenAtan2D(pp, tp);
         if (th < 0.0) th += kRhidenTwoPi;
         const double r_lut = at.r_max_fast(tau, th) * (1.0 - kRhidenContainMarg);
-        const double s_hint = (r_lut > 1e-6) ? (sinh(RhidenClamp(at.params.alpha_c * r_lut / si_safe, 0.0, kRhidenSinhClamp)) / at.params.alpha_c) : 0.0;
+        const double s_hint = (r_lut > 1e-6) ? (RhidenSinhPosD(RhidenClamp(at.params.alpha_c * r_lut / si_safe, 0.0, kRhidenSinhClamp)) * inv_ac) : 0.0;
 
         constexpr double shoot_tol = 1e-6;
         const double s_exact = RhidenShootSExact(I_cl, dl_per_s, dm_per_s, ds_per_s, s, s_hint, shoot_tol) * (1.0 - kRhidenContainMarg);
@@ -4355,8 +5476,8 @@ namespace
             return;
         }
 
-        const double r_in  = (si / at.params.alpha_c) * asinh(at.params.alpha_c * s);
-        const double r_lim = (si / at.params.alpha_c) * asinh(at.params.alpha_c * s_exact);
+        const double r_in  = (si * inv_ac) * RhidenAsinhPosD(at.params.alpha_c * s);
+        const double r_lim = (si * inv_ac) * RhidenAsinhPosD(at.params.alpha_c * s_exact);
         double r_out = r_in;
         if (r_lim > 1e-9)
         {
@@ -4364,18 +5485,25 @@ namespace
             if (u > kRhidenContainU0)
             {
                 const double w = 1.0 - kRhidenContainU0;
-                const double u_out = kRhidenContainU0 + w * tanh((u - kRhidenContainU0) / w);
+                const double u_out = kRhidenContainU0 + w * RhidenTanhPosD((u - kRhidenContainU0) / w);
                 r_out = u_out * r_lim;
             }
         }
-        double s_out = sinh(RhidenClamp(at.params.alpha_c * r_out / si_safe, 0.0, kRhidenSinhClamp)) / at.params.alpha_c;
+        double s_out = RhidenSinhPosD(RhidenClamp(at.params.alpha_c * r_out / si_safe, 0.0, kRhidenSinhClamp)) * inv_ac;
         if (s_out > s_exact) s_out = s_exact;
         const double u_out[3] = { I_cl, s_out * ts_unit, s_out * ps_unit };
         RhidenItpUnitToLinearSrgbNits(u_out, out_r, out_g, out_b);
         if (!RhidenFermiContainsSrgbNits(out_r, out_g, out_b, shoot_tol))
         {
-            const double u_safe[3] = { I_cl, s_exact * ts_unit, s_exact * ps_unit };
-            RhidenItpUnitToLinearSrgbNits(u_safe, out_r, out_g, out_b);
+            double s_safe = s_exact;
+            for (int g = 0; g < 6; ++g)
+            {
+                const double u_safe[3] = { I_cl, s_safe * ts_unit, s_safe * ps_unit };
+                RhidenItpUnitToLinearSrgbNits(u_safe, out_r, out_g, out_b);
+                if (RhidenFermiContainsSrgbNits(out_r, out_g, out_b, shoot_tol))
+                    break;
+                s_safe *= 0.992;
+            }
         }
     }
 
@@ -4399,23 +5527,25 @@ namespace
         if (io_r <= r_lut * 0.90)
             return;
 
-        // Exact in-gamut check first: if the point is already inside sRGB (within float32 round-trip epsilon),
-        // preserve it untouched as an exact T0 fixed point (prevents bilinear LUT sag at sharp primary corners like Blue [0,0,1]).
+        // Hoist (I, si, s_in, cth, sth, ts_unit, ps_unit) once for both exact in-gamut test and OOG ray shoot
+        const double I = RhidenClamp(io_tau / (at.params.k_i * kRhidenKItp), 0.0, 1.0);
+        const double si = RhidenHuntScale(I, at.params.gamma_i);
+        const double si_safe = (si > 1e-12) ? si : 1e-12;
+        const double inv_ac = 1.0 / at.params.alpha_c;
+        const double s_in = RhidenSinhPosD(RhidenClamp(at.params.alpha_c * io_r / si_safe, 0.0, kRhidenSinhClamp)) * inv_ac;
+        double sth, cth;
+        RhidenSinCosD(theta, sth, cth);
+        constexpr double inv_k = 1.0 / kRhidenKItp;
+        const double ps_unit = sth * inv_k;
+        const double ts_unit = ((cth - at.params.shear * sth) / at.params.beta) * inv_k;
+        const double u_in[3] = { I, s_in * ts_unit, s_in * ps_unit };
         double rn, gn, bn;
-        RhidenFermiToLinearSrgbNits(io_tau, io_r, theta, at.params, rn, gn, bn);
+        RhidenItpUnitToLinearSrgbNits(u_in, rn, gn, bn);
         if (RhidenFermiContainsSrgbNits(rn, gn, bn, 1e-5 * kRhidenYPeak))
             return;
 
         // Out-of-gamut pixel: tightly-bracketed hoisted s-ray shoot (zero 32-step scan, 0.00% OOG, 0.0000 deg hue drift)
-        const double I = RhidenClamp(io_tau / (at.params.k_i * kRhidenKItp), 0.0, 1.0);
-        const double si = RhidenHuntScale(I, at.params.gamma_i);
-        const double si_safe = (si > 1e-12) ? si : 1e-12;
-        const double s_in   = sinh(RhidenClamp(at.params.alpha_c * io_r  / si_safe, 0.0, kRhidenSinhClamp)) / at.params.alpha_c;
-        const double s_hint = sinh(RhidenClamp(at.params.alpha_c * r_lut / si_safe, 0.0, kRhidenSinhClamp)) / at.params.alpha_c;
-        const double cth = cos(theta), sth = sin(theta);
-        const double inv_k = 1.0 / kRhidenKItp;
-        const double ps_unit = sth * inv_k;
-        const double ts_unit = ((cth - at.params.shear * sth) / at.params.beta) * inv_k;
+        const double s_hint = RhidenSinhPosD(RhidenClamp(at.params.alpha_c * r_lut / si_safe, 0.0, kRhidenSinhClamp)) * inv_ac;
         const double dl_per_s = kRhidenItpToLmsp[0][1] * ts_unit + kRhidenItpToLmsp[0][2] * ps_unit;
         const double dm_per_s = kRhidenItpToLmsp[1][1] * ts_unit + kRhidenItpToLmsp[1][2] * ps_unit;
         const double ds_per_s = kRhidenItpToLmsp[2][1] * ts_unit + kRhidenItpToLmsp[2][2] * ps_unit;
@@ -4427,22 +5557,1498 @@ namespace
             io_r = 0.0;
             return;
         }
-        const double r_lim = (si / at.params.alpha_c) * asinh(at.params.alpha_c * s_lim);
+        const double r_lim = (si * inv_ac) * RhidenAsinhPosD(at.params.alpha_c * s_lim);
         const double u = io_r / r_lim;
         if (u > kRhidenContainU0)
         {
             const double w = 1.0 - kRhidenContainU0;
-            const double u_out = kRhidenContainU0 + w * tanh((u - kRhidenContainU0) / w);
+            const double u_out = kRhidenContainU0 + w * RhidenTanhPosD((u - kRhidenContainU0) / w);
             io_r = u_out * r_lim;
         }
         if (io_r > r_lim)
             io_r = r_lim;
     }
 
+    // Combined contain + linear-sRGB output:
+    // Evaluates exact linear sRGB first (hoisting I/si/s_in/sincos once), returning immediately on in-gamut pixels
+    // without touching r_max_fast/LUT, and reusing all hoisted quantities on OOG pixels (0.00% OOG, 0.0000 deg hue drift).
+    inline void RhidenContainChartWithLinear(double& io_tau, double& io_r, double theta, const RhidenBoundaryAtlas& at, double& out_r, double& out_g, double& out_b)
+    {
+        io_tau = RhidenClamp(io_tau, 0.0, at.tau_max);
+        const double I = RhidenClamp(io_tau / (at.params.k_i * kRhidenKItp), 0.0, 1.0);
+        if (io_r <= 0.0 || io_tau <= 1e-6 || io_tau >= at.tau_max - 1e-6)
+        {
+            io_r = 0.0;
+            const double u_ach[3] = { I, 0.0, 0.0 };
+            RhidenItpUnitToLinearSrgbNits(u_ach, out_r, out_g, out_b);
+            return;
+        }
+        const double si = RhidenHuntScale(I, at.params.gamma_i);
+        const double si_safe = (si > 1e-12) ? si : 1e-12;
+        const double inv_ac = 1.0 / at.params.alpha_c;
+        const double s_in = RhidenSinhPosD(RhidenClamp(at.params.alpha_c * io_r / si_safe, 0.0, kRhidenSinhClamp)) * inv_ac;
+        double sth, cth;
+        RhidenSinCosD(theta, sth, cth);
+        constexpr double inv_k = 1.0 / kRhidenKItp;
+        const double ps_unit = sth * inv_k;
+        const double ts_unit = ((cth - at.params.shear * sth) / at.params.beta) * inv_k;
+        const double u_in[3] = { I, s_in * ts_unit, s_in * ps_unit };
+        RhidenItpUnitToLinearSrgbNits(u_in, out_r, out_g, out_b);
+        if (RhidenFermiContainsSrgbNits(out_r, out_g, out_b, 1e-5 * kRhidenYPeak))
+            return;
+
+        const double r_lut = at.r_max_fast(io_tau, theta) * (1.0 - kRhidenContainMarg);
+        const double s_hint = (r_lut > 1e-6) ? (RhidenSinhPosD(RhidenClamp(at.params.alpha_c * r_lut / si_safe, 0.0, kRhidenSinhClamp)) * inv_ac) : 0.0;
+        const double dl_per_s = kRhidenItpToLmsp[0][1] * ts_unit + kRhidenItpToLmsp[0][2] * ps_unit;
+        const double dm_per_s = kRhidenItpToLmsp[1][1] * ts_unit + kRhidenItpToLmsp[1][2] * ps_unit;
+        const double ds_per_s = kRhidenItpToLmsp[2][1] * ts_unit + kRhidenItpToLmsp[2][2] * ps_unit;
+
+        constexpr double shoot_tol = 1e-6;
+        const double s_lim = RhidenShootSExact(I, dl_per_s, dm_per_s, ds_per_s, s_in, s_hint, shoot_tol) * (1.0 - kRhidenContainMarg);
+        if (s_lim <= 1e-9)
+        {
+            io_r = 0.0;
+            const double u_ach[3] = { I, 0.0, 0.0 };
+            RhidenItpUnitToLinearSrgbNits(u_ach, out_r, out_g, out_b);
+            return;
+        }
+        const double r_lim = (si * inv_ac) * RhidenAsinhPosD(at.params.alpha_c * s_lim);
+        const double u = io_r / r_lim;
+        if (u > kRhidenContainU0)
+        {
+            const double w = 1.0 - kRhidenContainU0;
+            const double u_out = kRhidenContainU0 + w * RhidenTanhPosD((u - kRhidenContainU0) / w);
+            io_r = u_out * r_lim;
+        }
+        if (io_r > r_lim)
+            io_r = r_lim;
+        const double s_out = RhidenSinhPosD(RhidenClamp(at.params.alpha_c * io_r / si_safe, 0.0, kRhidenSinhClamp)) * inv_ac;
+        const double u_out[3] = { I, s_out * ts_unit, s_out * ps_unit };
+        RhidenItpUnitToLinearSrgbNits(u_out, out_r, out_g, out_b);
+        if (!RhidenFermiContainsSrgbNits(out_r, out_g, out_b, shoot_tol))
+        {
+            double s_safe = s_lim;
+            for (int g = 0; g < 6; ++g)
+            {
+                const double u_safe[3] = { I, s_safe * ts_unit, s_safe * ps_unit };
+                RhidenItpUnitToLinearSrgbNits(u_safe, out_r, out_g, out_b);
+                if (RhidenFermiContainsSrgbNits(out_r, out_g, out_b, shoot_tol))
+                    break;
+                s_safe *= 0.992;
+            }
+        }
+    }
+
+#if IMGUI_RHIDEN_X64_SIMD
+    // Pure SSE2 4-lane FP32 linear SDR [r, g, b, 0] -> unit ITP [I, T_s, P_s, 0] (exact ST 2084 black floor)
+    inline __m128 RhidenLinSdrF32ToItpUnitSse2(__m128 rgb_lin)
+    {
+        const __m128 vr = _mm_shuffle_ps(rgb_lin, rgb_lin, _MM_SHUFFLE(0, 0, 0, 0));
+        const __m128 vg = _mm_shuffle_ps(rgb_lin, rgb_lin, _MM_SHUFFLE(1, 1, 1, 1));
+        const __m128 vb = _mm_shuffle_ps(rgb_lin, rgb_lin, _MM_SHUFFLE(2, 2, 2, 2));
+        const __m128 c0 = _mm_set_ps(0.0f, static_cast<float>(kRhidenSrgbToLms2100[2][0]), static_cast<float>(kRhidenSrgbToLms2100[1][0]), static_cast<float>(kRhidenSrgbToLms2100[0][0]));
+        const __m128 c1 = _mm_set_ps(0.0f, static_cast<float>(kRhidenSrgbToLms2100[2][1]), static_cast<float>(kRhidenSrgbToLms2100[1][1]), static_cast<float>(kRhidenSrgbToLms2100[0][1]));
+        const __m128 c2 = _mm_set_ps(0.0f, static_cast<float>(kRhidenSrgbToLms2100[2][2]), static_cast<float>(kRhidenSrgbToLms2100[1][2]), static_cast<float>(kRhidenSrgbToLms2100[0][2]));
+        const __m128 lms  = _mm_max_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(c0, vr), _mm_mul_ps(c1, vg)), _mm_mul_ps(c2, vb)), _mm_setzero_ps());
+        const __m128 lmsp = RhidenPqFwdSdrPsSse2(lms);
+        const __m128 vl = _mm_shuffle_ps(lmsp, lmsp, _MM_SHUFFLE(0, 0, 0, 0));
+        const __m128 vm = _mm_shuffle_ps(lmsp, lmsp, _MM_SHUFFLE(1, 1, 1, 1));
+        const __m128 vs = _mm_shuffle_ps(lmsp, lmsp, _MM_SHUFFLE(2, 2, 2, 2));
+        const __m128 i0 = _mm_set_ps(0.0f, static_cast<float>(kRhidenLmspToItp[2][0]), static_cast<float>(kRhidenLmspToItp[1][0]), static_cast<float>(kRhidenLmspToItp[0][0]));
+        const __m128 i1 = _mm_set_ps(0.0f, static_cast<float>(kRhidenLmspToItp[2][1]), static_cast<float>(kRhidenLmspToItp[1][1]), static_cast<float>(kRhidenLmspToItp[0][1]));
+        const __m128 i2 = _mm_set_ps(0.0f, static_cast<float>(kRhidenLmspToItp[2][2]), static_cast<float>(kRhidenLmspToItp[1][2]), static_cast<float>(kRhidenLmspToItp[0][2]));
+        return _mm_add_ps(_mm_add_ps(_mm_mul_ps(i0, vl), _mm_mul_ps(i1, vm)), _mm_mul_ps(i2, vs));
+    }
+
+    inline __m128 RhidenSrgbF32ToItpUnitSse2(float r, float g, float b)
+    {
+        return RhidenLinSdrF32ToItpUnitSse2(RhidenSrgbToLinSdrPsSse2(_mm_set_ps(0.0f, b, g, r)));
+    }
+
+    // Pure SSE2 4-lane FP32 unit ITP -> in-gamut RGB (sRGB or linear SDR); returns false if OOG so caller runs exact FP64 containment
+    inline bool RhidenItpUnitToRgbFastSse2(float I, float ts, float ps, bool want_srgb, float out_rgb[3])
+    {
+        const float Ic = (I < 0.0f) ? 0.0f : ((I > 1.0f) ? 1.0f : I);
+        const __m128 vI   = _mm_set1_ps(Ic);
+        const __m128 vts  = _mm_set1_ps(ts);
+        const __m128 vps  = _mm_set1_ps(ps);
+        const __m128 m1   = _mm_set_ps(0.0f, static_cast<float>(kRhidenItpToLmsp[2][1]), static_cast<float>(kRhidenItpToLmsp[1][1]), static_cast<float>(kRhidenItpToLmsp[0][1]));
+        const __m128 m2   = _mm_set_ps(0.0f, static_cast<float>(kRhidenItpToLmsp[2][2]), static_cast<float>(kRhidenItpToLmsp[1][2]), static_cast<float>(kRhidenItpToLmsp[0][2]));
+        const __m128 lmsp = _mm_add_ps(vI, _mm_add_ps(_mm_mul_ps(m1, vts), _mm_mul_ps(m2, vps)));
+        const __m128 v0   = _mm_setzero_ps();
+        const __m128 vpqm = _mm_set1_ps(0.5827f);
+        const __m128 lmsp_ok = _mm_and_ps(_mm_cmpge_ps(lmsp, v0), _mm_cmple_ps(lmsp, vpqm));
+        if ((_mm_movemask_ps(lmsp_ok) & 7) != 7)
+            return false;
+        const __m128 q  = RhidenPqInv10SdrPsSse2(_mm_min_ps(_mm_max_ps(lmsp, v0), vpqm));
+        const __m128 ql = _mm_shuffle_ps(q, q, _MM_SHUFFLE(0, 0, 0, 0));
+        const __m128 qm = _mm_shuffle_ps(q, q, _MM_SHUFFLE(1, 1, 1, 1));
+        const __m128 qs = _mm_shuffle_ps(q, q, _MM_SHUFFLE(2, 2, 2, 2));
+        const __m128 c0 = _mm_set_ps(0.0f, static_cast<float>(kRhidenLms2100ToSrgb[2][0]), static_cast<float>(kRhidenLms2100ToSrgb[1][0]), static_cast<float>(kRhidenLms2100ToSrgb[0][0]));
+        const __m128 c1 = _mm_set_ps(0.0f, static_cast<float>(kRhidenLms2100ToSrgb[2][1]), static_cast<float>(kRhidenLms2100ToSrgb[1][1]), static_cast<float>(kRhidenLms2100ToSrgb[0][1]));
+        const __m128 c2 = _mm_set_ps(0.0f, static_cast<float>(kRhidenLms2100ToSrgb[2][2]), static_cast<float>(kRhidenLms2100ToSrgb[1][2]), static_cast<float>(kRhidenLms2100ToSrgb[0][2]));
+        const __m128 rgb = _mm_add_ps(_mm_add_ps(_mm_mul_ps(c0, ql), _mm_mul_ps(c1, qm)), _mm_mul_ps(c2, qs));
+        const __m128 rgb_ok = _mm_and_ps(_mm_cmpge_ps(rgb, _mm_set1_ps(-1e-5f)), _mm_cmple_ps(rgb, _mm_set1_ps(1.00001f)));
+        if ((_mm_movemask_ps(rgb_ok) & 7) != 7)
+            return false;
+        const __m128 out = want_srgb ? RhidenLinearToSrgbPsSse2(rgb) : _mm_min_ps(_mm_max_ps(rgb, v0), _mm_set1_ps(1.0f));
+        float tmp[4];
+        _mm_storeu_ps(tmp, out);
+        out_rgb[0] = tmp[0];
+        out_rgb[1] = tmp[1];
+        out_rgb[2] = tmp[2];
+        return true;
+    }
+
+    inline bool RhidenGnomonicToRgbFastSse2(float I, float tp, float pp, const RhidenParamsD& p, bool want_srgb, float out_rgb[3])
+    {
+        const float inv_k = static_cast<float>(1.0 / kRhidenKItp);
+        const float ps    = pp * inv_k;
+        const float ts    = (tp * inv_k - static_cast<float>(p.shear) * ps) * static_cast<float>(1.0 / p.beta);
+        return RhidenItpUnitToRgbFastSse2(I, ts, ps, want_srgb, out_rgb);
+    }
+
+    inline ImU32 RhidenFloat4ToU32Sse2(float r, float g, float b, float a)
+    {
+#ifdef IMGUI_USE_BGRA_PACKED_COLOR
+        const __m128 v   = _mm_min_ps(_mm_max_ps(_mm_set_ps(a, r, g, b), _mm_setzero_ps()), _mm_set1_ps(1.0f));
+#else
+        const __m128 v   = _mm_min_ps(_mm_max_ps(_mm_set_ps(a, b, g, r), _mm_setzero_ps()), _mm_set1_ps(1.0f));
+#endif
+        const __m128i vi  = _mm_cvttps_epi32(_mm_add_ps(_mm_mul_ps(v, _mm_set1_ps(255.0f)), _mm_set1_ps(0.5f)));
+        const __m128i p16 = _mm_packs_epi32(vi, vi);
+        const __m128i p8  = _mm_packus_epi16(p16, p16);
+        return static_cast<ImU32>(_mm_cvtsi128_si32(p8));
+    }
+
+    // Pure SSE2 2x4-wide FP32 8-point geodesic JND quadrature (exact AVX2/SSE2 parity, zero call/vzeroupper overhead)
+    inline void RhidenGeodesicQuad8F32Sse2(
+        const float ua[3], const float diff[3], const RhidenParamsD& p,
+        bool const_I, float const_si2, float s_cum[9])
+    {
+        constexpr float kInvQuad = 0.125f;
+        const float k_f    = static_cast<float>(kRhidenKItp);
+        const float beta_f = static_cast<float>(p.beta);
+        const float sh_f   = static_cast<float>(p.shear);
+        const float ki_f   = static_cast<float>(p.k_i);
+        const float dI     = diff[0] * (kInvQuad * k_f);
+        const float dt     = diff[1] * (kInvQuad * k_f);
+        const float dp     = diff[2] * (kInvQuad * k_f);
+        const float dTp    = beta_f * dt + sh_f * dp;
+        const float dPp    = dp;
+        const __m128 v_ki_dI_sq = _mm_set1_ps((ki_f * dI) * (ki_f * dI));
+        const __m128 v_ac2      = _mm_set1_ps(static_cast<float>(p.alpha_c * p.alpha_c));
+        const __m128 v_ah2      = _mm_set1_ps(static_cast<float>(p.alpha_h * p.alpha_h));
+        const __m128 v_dTp      = _mm_set1_ps(dTp);
+        const __m128 v_dPp      = _mm_set1_ps(dPp);
+        const __m128 v_tp0      = _mm_set1_ps(k_f * (beta_f * ua[1] + sh_f * ua[2]));
+        const __m128 v_pp0      = _mm_set1_ps(k_f * ua[2]);
+        const __m128 v_dtp_full = _mm_set1_ps(k_f * (beta_f * diff[1] + sh_f * diff[2]));
+        const __m128 v_dpp_full = _mm_set1_ps(k_f * diff[2]);
+        const __m128 v_ua0      = _mm_set1_ps(ua[0]);
+        const __m128 v_df0      = _mm_set1_ps(diff[0]);
+        const __m128 v_eps      = _mm_set1_ps(1e-10f);
+        const __m128 v_one      = _mm_set1_ps(1.0f);
+        const __m128 v_const_si2 = _mm_set1_ps(const_si2);
+        const __m128 v_i0sq     = _mm_set1_ps(static_cast<float>(kRhidenHuntI0Sq));
+        const __m128 v_inv_ref  = _mm_set1_ps(static_cast<float>(1.0 / kRhidenHuntRefSq));
+        const __m128 v_gi       = _mm_set1_ps(static_cast<float>(p.gamma_i));
+        const __m128 v_min_i    = _mm_set1_ps(1e-6f);
+
+        auto eval_blk = [&](__m128 v_tm) -> __m128
+        {
+            const __m128 v_Tp  = _mm_add_ps(v_tp0, _mm_mul_ps(v_tm, v_dtp_full));
+            const __m128 v_Pp  = _mm_add_ps(v_pp0, _mm_mul_ps(v_tm, v_dpp_full));
+            const __m128 v_s2  = _mm_add_ps(_mm_add_ps(_mm_mul_ps(v_Tp, v_Tp), _mm_mul_ps(v_Pp, v_Pp)), v_eps);
+            const __m128 v_dot = _mm_add_ps(_mm_mul_ps(v_Tp, v_dTp), _mm_mul_ps(v_Pp, v_dPp));
+            const __m128 v_crs = _mm_sub_ps(_mm_mul_ps(v_Tp, v_dPp), _mm_mul_ps(v_Pp, v_dTp));
+            const __m128 v_dc  = _mm_mul_ps(v_s2, _mm_add_ps(v_one, _mm_mul_ps(v_ac2, v_s2)));
+            const __m128 v_dh  = _mm_mul_ps(v_s2, _mm_add_ps(v_one, _mm_mul_ps(v_ah2, v_s2)));
+            const __m128 v_A   = _mm_add_ps(_mm_div_ps(_mm_mul_ps(v_dot, v_dot), v_dc),
+                                            _mm_div_ps(_mm_mul_ps(v_crs, v_crs), v_dh));
+            __m128 v_si2 = v_const_si2;
+            if (!const_I)
+            {
+                __m128 v_Im = _mm_add_ps(v_ua0, _mm_mul_ps(v_tm, v_df0));
+                v_Im = _mm_min_ps(_mm_max_ps(v_Im, v_min_i), v_one);
+                const __m128 v_base = _mm_mul_ps(_mm_add_ps(_mm_mul_ps(v_Im, v_Im), v_i0sq), v_inv_ref);
+                v_si2 = RhidenExp2PsSse2(_mm_mul_ps(v_gi, RhidenLog2PosPsSse2(v_base)));
+            }
+            return _mm_sqrt_ps(_mm_add_ps(v_ki_dI_sq, _mm_mul_ps(v_si2, v_A)));
+        };
+        float ds_buf[8];
+        _mm_storeu_ps(ds_buf + 0, eval_blk(_mm_set_ps(3.5f * kInvQuad, 2.5f * kInvQuad, 1.5f * kInvQuad, 0.5f * kInvQuad)));
+        _mm_storeu_ps(ds_buf + 4, eval_blk(_mm_set_ps(7.5f * kInvQuad, 6.5f * kInvQuad, 5.5f * kInvQuad, 4.5f * kInvQuad)));
+        s_cum[0] = 0.0f;
+        for (int i = 0; i < 8; ++i)
+            s_cum[i + 1] = s_cum[i] + ds_buf[i];
+    }
+#endif
+
+#if IMGUI_RHIDEN_X64_SIMD
+    // 4-wide AVX2+FMA FP64 segment energy & gradient evaluator for SolveRhidenGeodesicSegment3D (ends with vzeroupper)
+    IMGUI_RHIDEN_AVX2_FN static double RhidenGeodesicEnergyGradAvx2(const double* pts, int n_seg, const RhidenParamsD& p, double* grad_out)
+    {
+        if (grad_out)
+            memset(grad_out, 0, sizeof(double) * static_cast<size_t>((n_seg + 1) * 3));
+        double E = 0.0;
+        const __m256d v_half = _mm256_set1_pd(0.5);
+        const __m256d v_one  = _mm256_set1_pd(1.0);
+        const __m256d v_two  = _mm256_set1_pd(2.0);
+        const __m256d v_k    = _mm256_set1_pd(kRhidenKItp);
+        const __m256d v_beta = _mm256_set1_pd(p.beta);
+        const __m256d v_sh   = _mm256_set1_pd(p.shear);
+        const __m256d v_ac2  = _mm256_set1_pd(p.alpha_c * p.alpha_c);
+        const __m256d v_ah2  = _mm256_set1_pd(p.alpha_h * p.alpha_h);
+        const __m256d v_ki   = _mm256_set1_pd(p.k_i);
+        const __m256d v_gdu0_c = _mm256_set1_pd(2.0 * (p.k_i * p.k_i) * (kRhidenKItp * kRhidenKItp));
+        const __m256d v_eps  = _mm256_set1_pd(1e-10);
+        const bool has_gamma = (p.gamma_i != 0.0);
+
+        int k = 0;
+        for (; k + 4 <= n_seg; k += 4)
+        {
+            const double* p0 = pts + (k + 0) * 3;
+            const double* p1 = pts + (k + 1) * 3;
+            const double* p2 = pts + (k + 2) * 3;
+            const double* p3 = pts + (k + 3) * 3;
+            const double* p4 = pts + (k + 4) * 3;
+
+            const __m256d a0 = _mm256_set_pd(p3[0], p2[0], p1[0], p0[0]);
+            const __m256d b0 = _mm256_set_pd(p4[0], p3[0], p2[0], p1[0]);
+            const __m256d a1 = _mm256_set_pd(p3[1], p2[1], p1[1], p0[1]);
+            const __m256d b1 = _mm256_set_pd(p4[1], p3[1], p2[1], p1[1]);
+            const __m256d a2 = _mm256_set_pd(p3[2], p2[2], p1[2], p0[2]);
+            const __m256d b2 = _mm256_set_pd(p4[2], p3[2], p2[2], p1[2]);
+
+            const __m256d um0 = _mm256_mul_pd(v_half, _mm256_add_pd(a0, b0));
+            const __m256d um1 = _mm256_mul_pd(v_half, _mm256_add_pd(a1, b1));
+            const __m256d um2 = _mm256_mul_pd(v_half, _mm256_add_pd(a2, b2));
+            const __m256d du0 = _mm256_sub_pd(b0, a0);
+            const __m256d du1 = _mm256_sub_pd(b1, a1);
+            const __m256d du2 = _mm256_sub_pd(b2, a2);
+
+            const __m256d ts = _mm256_mul_pd(um1, v_k);
+            const __m256d ps = _mm256_mul_pd(um2, v_k);
+            const __m256d dI = _mm256_mul_pd(du0, v_k);
+            const __m256d dt = _mm256_mul_pd(du1, v_k);
+            const __m256d dp = _mm256_mul_pd(du2, v_k);
+
+            const __m256d Tp  = _mm256_fmadd_pd(v_beta, ts, _mm256_mul_pd(v_sh, ps));
+            const __m256d Pp  = ps;
+            const __m256d dTp = _mm256_fmadd_pd(v_beta, dt, _mm256_mul_pd(v_sh, dp));
+            const __m256d dPp = dp;
+
+            const __m256d s2  = _mm256_fmadd_pd(Pp, Pp, _mm256_fmadd_pd(Tp, Tp, v_eps));
+            const __m256d dot = _mm256_fmadd_pd(Pp, dPp, _mm256_mul_pd(Tp, dTp));
+            const __m256d crs = _mm256_fmsub_pd(Tp, dPp, _mm256_mul_pd(Pp, dTp));
+
+            const __m256d inv_c = _mm256_div_pd(v_one, _mm256_mul_pd(s2, _mm256_fmadd_pd(v_ac2, s2, v_one)));
+            const __m256d inv_h = _mm256_div_pd(v_one, _mm256_mul_pd(s2, _mm256_fmadd_pd(v_ah2, s2, v_one)));
+            const __m256d dot2  = _mm256_mul_pd(dot, dot);
+            const __m256d crs2  = _mm256_mul_pd(crs, crs);
+            const __m256d A     = _mm256_fmadd_pd(dot2, inv_c, _mm256_mul_pd(crs2, inv_h));
+
+            __m256d si2 = v_one;
+            __m256d dsi2_dI = _mm256_setzero_pd();
+            if (has_gamma)
+            {
+                const __m256d Ic = _mm256_min_pd(_mm256_max_pd(um0, _mm256_set1_pd(1e-6)), v_one);
+                const __m256d i2_plus = _mm256_fmadd_pd(Ic, Ic, _mm256_set1_pd(kRhidenHuntI0Sq));
+                const __m256d v_base = _mm256_mul_pd(i2_plus, _mm256_set1_pd(1.0 / kRhidenHuntRefSq));
+                si2 = RhidenPowPosPdAvx2(v_base, p.gamma_i);
+                dsi2_dI = _mm256_div_pd(_mm256_mul_pd(_mm256_mul_pd(_mm256_set1_pd(p.gamma_i), si2), _mm256_mul_pd(v_two, Ic)), i2_plus);
+            }
+
+            const __m256d kidI = _mm256_mul_pd(v_ki, dI);
+            const __m256d ds2  = _mm256_fmadd_pd(si2, A, _mm256_mul_pd(kidI, kidI));
+            alignas(32) double ds2_arr[4];
+            _mm256_store_pd(ds2_arr, ds2);
+            E += ds2_arr[0] + ds2_arr[1] + ds2_arr[2] + ds2_arr[3];
+
+            if (grad_out)
+            {
+                const __m256d g_dot = _mm256_mul_pd(_mm256_mul_pd(v_two, dot), inv_c);
+                const __m256d g_crs = _mm256_mul_pd(_mm256_mul_pd(v_two, crs), inv_h);
+                const __m256d g_dTp = _mm256_mul_pd(si2, _mm256_fmsub_pd(g_dot, Tp, _mm256_mul_pd(g_crs, Pp)));
+                const __m256d g_dPp = _mm256_mul_pd(si2, _mm256_fmadd_pd(g_dot, Pp, _mm256_mul_pd(g_crs, Tp)));
+
+                const __m256d d_invc = _mm256_mul_pd(_mm256_sub_pd(_mm256_setzero_pd(), _mm256_fmadd_pd(_mm256_mul_pd(v_two, v_ac2), s2, v_one)), _mm256_mul_pd(inv_c, inv_c));
+                const __m256d d_invh = _mm256_mul_pd(_mm256_sub_pd(_mm256_setzero_pd(), _mm256_fmadd_pd(_mm256_mul_pd(v_two, v_ah2), s2, v_one)), _mm256_mul_pd(inv_h, inv_h));
+                const __m256d g_s2   = _mm256_fmadd_pd(dot2, d_invc, _mm256_mul_pd(crs2, d_invh));
+                const __m256d two_gs2 = _mm256_mul_pd(v_two, g_s2);
+                const __m256d g_Tp   = _mm256_mul_pd(si2, _mm256_fmadd_pd(two_gs2, Tp, _mm256_fmadd_pd(g_dot, dTp, _mm256_mul_pd(g_crs, dPp))));
+                const __m256d g_Pp   = _mm256_mul_pd(si2, _mm256_fmadd_pd(two_gs2, Pp, _mm256_fmsub_pd(g_dot, dPp, _mm256_mul_pd(g_crs, dTp))));
+
+                const __m256d gu0  = _mm256_mul_pd(dsi2_dI, A);
+                const __m256d gu1  = _mm256_mul_pd(v_k, _mm256_mul_pd(v_beta, g_Tp));
+                const __m256d gu2  = _mm256_mul_pd(v_k, _mm256_fmadd_pd(v_sh, g_Tp, g_Pp));
+                const __m256d gdu0 = _mm256_mul_pd(v_gdu0_c, du0);
+                const __m256d gdu1 = _mm256_mul_pd(v_k, _mm256_mul_pd(v_beta, g_dTp));
+                const __m256d gdu2 = _mm256_mul_pd(v_k, _mm256_fmadd_pd(v_sh, g_dTp, g_dPp));
+
+                const __m256d hgu0 = _mm256_mul_pd(v_half, gu0);
+                const __m256d hgu1 = _mm256_mul_pd(v_half, gu1);
+                const __m256d hgu2 = _mm256_mul_pd(v_half, gu2);
+
+                alignas(32) double m0[4], m1[4], m2[4], r0[4], r1[4], r2[4];
+                _mm256_store_pd(m0, _mm256_sub_pd(hgu0, gdu0));
+                _mm256_store_pd(m1, _mm256_sub_pd(hgu1, gdu1));
+                _mm256_store_pd(m2, _mm256_sub_pd(hgu2, gdu2));
+                _mm256_store_pd(r0, _mm256_add_pd(hgu0, gdu0));
+                _mm256_store_pd(r1, _mm256_add_pd(hgu1, gdu1));
+                _mm256_store_pd(r2, _mm256_add_pd(hgu2, gdu2));
+                for (int j = 0; j < 4; ++j)
+                {
+                    const int idx = k + j;
+                    grad_out[idx * 3 + 0]       += m0[j];
+                    grad_out[idx * 3 + 1]       += m1[j];
+                    grad_out[idx * 3 + 2]       += m2[j];
+                    grad_out[(idx + 1) * 3 + 0] += r0[j];
+                    grad_out[(idx + 1) * 3 + 1] += r1[j];
+                    grad_out[(idx + 1) * 3 + 2] += r2[j];
+                }
+            }
+        }
+        _mm256_zeroupper();
+
+        for (; k < n_seg; ++k)
+        {
+            const double* a = pts + k * 3;
+            const double* b = pts + (k + 1) * 3;
+            const double um[3] = { 0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]), 0.5 * (a[2] + b[2]) };
+            const double du[3] = { b[0] - a[0], b[1] - a[1], b[2] - a[2] };
+            double gu[3], gdu[3];
+            E += RhidenQuadValGrad(um, du, p, grad_out ? gu : NULL, grad_out ? gdu : NULL);
+            if (grad_out)
+            {
+                for (int c = 0; c < 3; ++c)
+                {
+                    grad_out[k * 3 + c]       += 0.5 * gu[c] - gdu[c];
+                    grad_out[(k + 1) * 3 + c] += 0.5 * gu[c] + gdu[c];
+                }
+            }
+        }
+        if (grad_out)
+        {
+            grad_out[0] = grad_out[1] = grad_out[2] = 0.0;
+            grad_out[n_seg * 3 + 0] = grad_out[n_seg * 3 + 1] = grad_out[n_seg * 3 + 2] = 0.0;
+        }
+        return E;
+    }
+
+    // Pure SSE2 2-wide FP64 segment energy & gradient evaluator for SolveRhidenGeodesicSegment3D
+    static double RhidenGeodesicEnergyGradSse2(const double* pts, int n_seg, const RhidenParamsD& p, double* grad_out)
+    {
+        if (grad_out)
+            memset(grad_out, 0, sizeof(double) * static_cast<size_t>((n_seg + 1) * 3));
+        double E = 0.0;
+        const __m128d v_half = _mm_set1_pd(0.5);
+        const __m128d v_one  = _mm_set1_pd(1.0);
+        const __m128d v_two  = _mm_set1_pd(2.0);
+        const __m128d v_k    = _mm_set1_pd(kRhidenKItp);
+        const __m128d v_beta = _mm_set1_pd(p.beta);
+        const __m128d v_sh   = _mm_set1_pd(p.shear);
+        const __m128d v_ac2  = _mm_set1_pd(p.alpha_c * p.alpha_c);
+        const __m128d v_ah2  = _mm_set1_pd(p.alpha_h * p.alpha_h);
+        const __m128d v_ki   = _mm_set1_pd(p.k_i);
+        const __m128d v_gdu0_c = _mm_set1_pd(2.0 * (p.k_i * p.k_i) * (kRhidenKItp * kRhidenKItp));
+        const __m128d v_eps  = _mm_set1_pd(1e-10);
+        const bool has_gamma = (p.gamma_i != 0.0);
+
+        int k = 0;
+        for (; k + 2 <= n_seg; k += 2)
+        {
+            const double* p0 = pts + (k + 0) * 3;
+            const double* p1 = pts + (k + 1) * 3;
+            const double* p2 = pts + (k + 2) * 3;
+
+            const __m128d a0 = _mm_set_pd(p1[0], p0[0]);
+            const __m128d b0 = _mm_set_pd(p2[0], p1[0]);
+            const __m128d a1 = _mm_set_pd(p1[1], p0[1]);
+            const __m128d b1 = _mm_set_pd(p2[1], p1[1]);
+            const __m128d a2 = _mm_set_pd(p1[2], p0[2]);
+            const __m128d b2 = _mm_set_pd(p2[2], p1[2]);
+
+            const __m128d um0 = _mm_mul_pd(v_half, _mm_add_pd(a0, b0));
+            const __m128d um1 = _mm_mul_pd(v_half, _mm_add_pd(a1, b1));
+            const __m128d um2 = _mm_mul_pd(v_half, _mm_add_pd(a2, b2));
+            const __m128d du0 = _mm_sub_pd(b0, a0);
+            const __m128d du1 = _mm_sub_pd(b1, a1);
+            const __m128d du2 = _mm_sub_pd(b2, a2);
+
+            const __m128d ts = _mm_mul_pd(um1, v_k);
+            const __m128d ps = _mm_mul_pd(um2, v_k);
+            const __m128d dI = _mm_mul_pd(du0, v_k);
+            const __m128d dt = _mm_mul_pd(du1, v_k);
+            const __m128d dp = _mm_mul_pd(du2, v_k);
+
+            const __m128d Tp  = _mm_add_pd(_mm_mul_pd(v_beta, ts), _mm_mul_pd(v_sh, ps));
+            const __m128d Pp  = ps;
+            const __m128d dTp = _mm_add_pd(_mm_mul_pd(v_beta, dt), _mm_mul_pd(v_sh, dp));
+            const __m128d dPp = dp;
+
+            const __m128d s2  = _mm_add_pd(_mm_add_pd(_mm_mul_pd(Tp, Tp), _mm_mul_pd(Pp, Pp)), v_eps);
+            const __m128d dot = _mm_add_pd(_mm_mul_pd(Tp, dTp), _mm_mul_pd(Pp, dPp));
+            const __m128d crs = _mm_sub_pd(_mm_mul_pd(Tp, dPp), _mm_mul_pd(Pp, dTp));
+
+            const __m128d inv_c = _mm_div_pd(v_one, _mm_mul_pd(s2, _mm_add_pd(v_one, _mm_mul_pd(v_ac2, s2))));
+            const __m128d inv_h = _mm_div_pd(v_one, _mm_mul_pd(s2, _mm_add_pd(v_one, _mm_mul_pd(v_ah2, s2))));
+            const __m128d dot2  = _mm_mul_pd(dot, dot);
+            const __m128d crs2  = _mm_mul_pd(crs, crs);
+            const __m128d A     = _mm_add_pd(_mm_mul_pd(dot2, inv_c), _mm_mul_pd(crs2, inv_h));
+
+            __m128d si2 = v_one;
+            __m128d dsi2_dI = _mm_setzero_pd();
+            if (has_gamma)
+            {
+                const __m128d Ic = _mm_min_pd(_mm_max_pd(um0, _mm_set1_pd(1e-6)), v_one);
+                const __m128d i2_plus = _mm_add_pd(_mm_mul_pd(Ic, Ic), _mm_set1_pd(kRhidenHuntI0Sq));
+                const __m128d v_base = _mm_mul_pd(i2_plus, _mm_set1_pd(1.0 / kRhidenHuntRefSq));
+                si2 = RhidenExp2PdSse2(_mm_mul_pd(_mm_set1_pd(p.gamma_i), RhidenLog2PosPdSse2(v_base)));
+                dsi2_dI = _mm_div_pd(_mm_mul_pd(_mm_mul_pd(_mm_set1_pd(p.gamma_i), si2), _mm_mul_pd(v_two, Ic)), i2_plus);
+            }
+
+            const __m128d kidI = _mm_mul_pd(v_ki, dI);
+            const __m128d ds2  = _mm_add_pd(_mm_mul_pd(kidI, kidI), _mm_mul_pd(si2, A));
+            double ds2_arr[2];
+            _mm_storeu_pd(ds2_arr, ds2);
+            E += ds2_arr[0] + ds2_arr[1];
+
+            if (grad_out)
+            {
+                const __m128d g_dot = _mm_mul_pd(_mm_mul_pd(v_two, dot), inv_c);
+                const __m128d g_crs = _mm_mul_pd(_mm_mul_pd(v_two, crs), inv_h);
+                const __m128d g_dTp = _mm_mul_pd(si2, _mm_sub_pd(_mm_mul_pd(g_dot, Tp), _mm_mul_pd(g_crs, Pp)));
+                const __m128d g_dPp = _mm_mul_pd(si2, _mm_add_pd(_mm_mul_pd(g_dot, Pp), _mm_mul_pd(g_crs, Tp)));
+
+                const __m128d d_invc = _mm_mul_pd(_mm_sub_pd(_mm_setzero_pd(), _mm_add_pd(v_one, _mm_mul_pd(_mm_mul_pd(v_two, v_ac2), s2))), _mm_mul_pd(inv_c, inv_c));
+                const __m128d d_invh = _mm_mul_pd(_mm_sub_pd(_mm_setzero_pd(), _mm_add_pd(v_one, _mm_mul_pd(_mm_mul_pd(v_two, v_ah2), s2))), _mm_mul_pd(inv_h, inv_h));
+                const __m128d g_s2   = _mm_add_pd(_mm_mul_pd(dot2, d_invc), _mm_mul_pd(crs2, d_invh));
+                const __m128d two_gs2 = _mm_mul_pd(v_two, g_s2);
+                const __m128d g_Tp   = _mm_mul_pd(si2, _mm_add_pd(_mm_add_pd(_mm_mul_pd(g_dot, dTp), _mm_mul_pd(g_crs, dPp)), _mm_mul_pd(two_gs2, Tp)));
+                const __m128d g_Pp   = _mm_mul_pd(si2, _mm_add_pd(_mm_sub_pd(_mm_mul_pd(g_dot, dPp), _mm_mul_pd(g_crs, dTp)), _mm_mul_pd(two_gs2, Pp)));
+
+                const __m128d gu0  = _mm_mul_pd(dsi2_dI, A);
+                const __m128d gu1  = _mm_mul_pd(v_k, _mm_mul_pd(v_beta, g_Tp));
+                const __m128d gu2  = _mm_mul_pd(v_k, _mm_add_pd(_mm_mul_pd(v_sh, g_Tp), g_Pp));
+                const __m128d gdu0 = _mm_mul_pd(v_gdu0_c, du0);
+                const __m128d gdu1 = _mm_mul_pd(v_k, _mm_mul_pd(v_beta, g_dTp));
+                const __m128d gdu2 = _mm_mul_pd(v_k, _mm_add_pd(_mm_mul_pd(v_sh, g_dTp), g_dPp));
+
+                const __m128d hgu0 = _mm_mul_pd(v_half, gu0);
+                const __m128d hgu1 = _mm_mul_pd(v_half, gu1);
+                const __m128d hgu2 = _mm_mul_pd(v_half, gu2);
+
+                double m0[2], m1[2], m2[2], r0[2], r1[2], r2[2];
+                _mm_storeu_pd(m0, _mm_sub_pd(hgu0, gdu0));
+                _mm_storeu_pd(m1, _mm_sub_pd(hgu1, gdu1));
+                _mm_storeu_pd(m2, _mm_sub_pd(hgu2, gdu2));
+                _mm_storeu_pd(r0, _mm_add_pd(hgu0, gdu0));
+                _mm_storeu_pd(r1, _mm_add_pd(hgu1, gdu1));
+                _mm_storeu_pd(r2, _mm_add_pd(hgu2, gdu2));
+                for (int j = 0; j < 2; ++j)
+                {
+                    const int idx = k + j;
+                    grad_out[idx * 3 + 0]       += m0[j];
+                    grad_out[idx * 3 + 1]       += m1[j];
+                    grad_out[idx * 3 + 2]       += m2[j];
+                    grad_out[(idx + 1) * 3 + 0] += r0[j];
+                    grad_out[(idx + 1) * 3 + 1] += r1[j];
+                    grad_out[(idx + 1) * 3 + 2] += r2[j];
+                }
+            }
+        }
+        for (; k < n_seg; ++k)
+        {
+            const double* a = pts + k * 3;
+            const double* b = pts + (k + 1) * 3;
+            const double um[3] = { 0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]), 0.5 * (a[2] + b[2]) };
+            const double du[3] = { b[0] - a[0], b[1] - a[1], b[2] - a[2] };
+            double gu[3], gdu[3];
+            E += RhidenQuadValGrad(um, du, p, grad_out ? gu : NULL, grad_out ? gdu : NULL);
+            if (grad_out)
+            {
+                for (int c = 0; c < 3; ++c)
+                {
+                    grad_out[k * 3 + c]       += 0.5 * gu[c] - gdu[c];
+                    grad_out[(k + 1) * 3 + c] += 0.5 * gu[c] + gdu[c];
+                }
+            }
+        }
+        if (grad_out)
+        {
+            grad_out[0] = grad_out[1] = grad_out[2] = 0.0;
+            grad_out[n_seg * 3 + 0] = grad_out[n_seg * 3 + 1] = grad_out[n_seg * 3 + 2] = 0.0;
+        }
+        return E;
+    }
+#endif
+
+    // Exact closed-form Thomas multipliers k / (k + 1) for 1-D discrete Laplacian L_N = tridiag(-1, 2, -1)
+    constexpr double kRhidenThomasMult[65] = {
+         0.0 /  1.0,  1.0 /  2.0,  2.0 /  3.0,  3.0 /  4.0,  4.0 /  5.0,  5.0 /  6.0,  6.0 /  7.0,  7.0 /  8.0,
+         8.0 /  9.0,  9.0 / 10.0, 10.0 / 11.0, 11.0 / 12.0, 12.0 / 13.0, 13.0 / 14.0, 14.0 / 15.0, 15.0 / 16.0,
+        16.0 / 17.0, 17.0 / 18.0, 18.0 / 19.0, 19.0 / 20.0, 20.0 / 21.0, 21.0 / 22.0, 22.0 / 23.0, 23.0 / 24.0,
+        24.0 / 25.0, 25.0 / 26.0, 26.0 / 27.0, 27.0 / 28.0, 28.0 / 29.0, 29.0 / 30.0, 30.0 / 31.0, 31.0 / 32.0,
+        32.0 / 33.0, 33.0 / 34.0, 34.0 / 35.0, 35.0 / 36.0, 36.0 / 37.0, 37.0 / 38.0, 38.0 / 39.0, 39.0 / 40.0,
+        40.0 / 41.0, 41.0 / 42.0, 42.0 / 43.0, 43.0 / 44.0, 44.0 / 45.0, 45.0 / 46.0, 46.0 / 47.0, 47.0 / 48.0,
+        48.0 / 49.0, 49.0 / 50.0, 50.0 / 51.0, 51.0 / 52.0, 52.0 / 53.0, 53.0 / 54.0, 54.0 / 55.0, 55.0 / 56.0,
+        56.0 / 57.0, 57.0 / 58.0, 58.0 / 59.0, 59.0 / 60.0, 60.0 / 61.0, 61.0 / 62.0, 62.0 / 63.0, 63.0 / 64.0,
+        64.0 / 65.0
+    };
+
+#if IMGUI_RHIDEN_X64_SIMD
+    // 4-wide AVX2+FMA FP64 Laplacian-preconditioned Polak-Ribiere NCG for 2-D chromatic geodesic (gamma_i == 0, ends with vzeroupper)
+    IMGUI_RHIDEN_AVX2_FN static void SolveRhidenGeodesic2DAvx2(double* tp, double* pp, int n_seg, double ac2, double ah2)
+    {
+        const int m = n_seg - 1;
+        alignas(32) double gt[68], gp[68], gt_prev[68], gp_prev[68];
+        alignas(32) double zt[68], zp[68], dt[68], dp[68];
+        alignas(32) double tr_t[68], tr_p[68];
+        alignas(32) double l_tp[68], r_tp[68], l_pp[68], r_pp[68];
+
+        const __m256d v_half = _mm256_set1_pd(0.5);
+        const __m256d v_one  = _mm256_set1_pd(1.0);
+        const __m256d v_two  = _mm256_set1_pd(2.0);
+        const __m256d v_zero = _mm256_setzero_pd();
+        const __m256d v_eps  = _mm256_set1_pd(1e-10);
+        const __m256d v_ac2  = _mm256_set1_pd(ac2);
+        const __m256d v_ah2  = _mm256_set1_pd(ah2);
+        const __m256d v_2ac2 = _mm256_set1_pd(2.0 * ac2);
+        const __m256d v_2ah2 = _mm256_set1_pd(2.0 * ah2);
+
+        auto eval_eg = [&](const double* ta, const double* pa, double* gto, double* gpo) -> double
+        {
+            __m256d v_E = v_zero;
+            int k = 0;
+            for (; k + 4 <= n_seg; k += 4)
+            {
+                const __m256d atp  = _mm256_loadu_pd(ta + k);
+                const __m256d btp  = _mm256_loadu_pd(ta + k + 1);
+                const __m256d app  = _mm256_loadu_pd(pa + k);
+                const __m256d bpp  = _mm256_loadu_pd(pa + k + 1);
+                const __m256d Tp   = _mm256_mul_pd(v_half, _mm256_add_pd(atp, btp));
+                const __m256d Pp   = _mm256_mul_pd(v_half, _mm256_add_pd(app, bpp));
+                const __m256d dTp  = _mm256_sub_pd(btp, atp);
+                const __m256d dPp  = _mm256_sub_pd(bpp, app);
+                const __m256d s2   = _mm256_fmadd_pd(Pp, Pp, _mm256_fmadd_pd(Tp, Tp, v_eps));
+                const __m256d dot  = _mm256_fmadd_pd(Pp, dPp, _mm256_mul_pd(Tp, dTp));
+                const __m256d crs  = _mm256_fmsub_pd(Tp, dPp, _mm256_mul_pd(Pp, dTp));
+                const __m256d invc = _mm256_div_pd(v_one, _mm256_mul_pd(s2, _mm256_fmadd_pd(v_ac2, s2, v_one)));
+                const __m256d invh = _mm256_div_pd(v_one, _mm256_mul_pd(s2, _mm256_fmadd_pd(v_ah2, s2, v_one)));
+                const __m256d dot2 = _mm256_mul_pd(dot, dot);
+                const __m256d crs2 = _mm256_mul_pd(crs, crs);
+                v_E = _mm256_add_pd(v_E, _mm256_fmadd_pd(dot2, invc, _mm256_mul_pd(crs2, invh)));
+                if (gto)
+                {
+                    const __m256d g_dot   = _mm256_mul_pd(_mm256_mul_pd(v_two, dot), invc);
+                    const __m256d g_crs   = _mm256_mul_pd(_mm256_mul_pd(v_two, crs), invh);
+                    const __m256d g_dTp   = _mm256_fmsub_pd(g_dot, Tp, _mm256_mul_pd(g_crs, Pp));
+                    const __m256d g_dPp   = _mm256_fmadd_pd(g_dot, Pp, _mm256_mul_pd(g_crs, Tp));
+                    const __m256d d_invc  = _mm256_mul_pd(_mm256_sub_pd(v_zero, _mm256_fmadd_pd(v_2ac2, s2, v_one)), _mm256_mul_pd(invc, invc));
+                    const __m256d d_invh  = _mm256_mul_pd(_mm256_sub_pd(v_zero, _mm256_fmadd_pd(v_2ah2, s2, v_one)), _mm256_mul_pd(invh, invh));
+                    const __m256d two_gs2 = _mm256_mul_pd(v_two, _mm256_fmadd_pd(dot2, d_invc, _mm256_mul_pd(crs2, d_invh)));
+                    const __m256d h_Tp    = _mm256_mul_pd(v_half, _mm256_fmadd_pd(two_gs2, Tp, _mm256_fmadd_pd(g_dot, dTp, _mm256_mul_pd(g_crs, dPp))));
+                    const __m256d h_Pp    = _mm256_mul_pd(v_half, _mm256_fmadd_pd(two_gs2, Pp, _mm256_fmsub_pd(g_dot, dPp, _mm256_mul_pd(g_crs, dTp))));
+                    _mm256_store_pd(l_tp + k, _mm256_sub_pd(h_Tp, g_dTp));
+                    _mm256_store_pd(r_tp + k, _mm256_add_pd(h_Tp, g_dTp));
+                    _mm256_store_pd(l_pp + k, _mm256_sub_pd(h_Pp, g_dPp));
+                    _mm256_store_pd(r_pp + k, _mm256_add_pd(h_Pp, g_dPp));
+                }
+            }
+            alignas(32) double e_arr[4];
+            _mm256_store_pd(e_arr, v_E);
+            double E = (e_arr[0] + e_arr[1]) + (e_arr[2] + e_arr[3]);
+            for (; k < n_seg; ++k)
+            {
+                const double Tp   = 0.5 * (ta[k] + ta[k + 1]);
+                const double Pp   = 0.5 * (pa[k] + pa[k + 1]);
+                const double dTp  = ta[k + 1] - ta[k];
+                const double dPp  = pa[k + 1] - pa[k];
+                const double s2   = Tp * Tp + Pp * Pp + 1e-10;
+                const double dot  = Tp * dTp + Pp * dPp;
+                const double crs  = Tp * dPp - Pp * dTp;
+                const double invc = 1.0 / (s2 * (1.0 + ac2 * s2));
+                const double invh = 1.0 / (s2 * (1.0 + ah2 * s2));
+                const double dot2 = dot * dot;
+                const double crs2 = crs * crs;
+                E += dot2 * invc + crs2 * invh;
+                if (gto)
+                {
+                    const double g_dot   = 2.0 * dot * invc;
+                    const double g_crs   = 2.0 * crs * invh;
+                    const double g_dTp   = g_dot * Tp - g_crs * Pp;
+                    const double g_dPp   = g_dot * Pp + g_crs * Tp;
+                    const double d_invc  = -(1.0 + 2.0 * ac2 * s2) * (invc * invc);
+                    const double d_invh  = -(1.0 + 2.0 * ah2 * s2) * (invh * invh);
+                    const double two_gs2 = 2.0 * (dot2 * d_invc + crs2 * d_invh);
+                    const double h_Tp    = 0.5 * (g_dot * dTp + g_crs * dPp + two_gs2 * Tp);
+                    const double h_Pp    = 0.5 * (g_dot * dPp - g_crs * dTp + two_gs2 * Pp);
+                    l_tp[k] = h_Tp - g_dTp;
+                    r_tp[k] = h_Tp + g_dTp;
+                    l_pp[k] = h_Pp - g_dPp;
+                    r_pp[k] = h_Pp + g_dPp;
+                }
+            }
+            if (gto)
+            {
+                gto[0] = gpo[0] = 0.0;
+                gto[n_seg] = gpo[n_seg] = 0.0;
+                for (int j = 1; j < n_seg; ++j)
+                {
+                    gto[j] = l_tp[j] + r_tp[j - 1];
+                    gpo[j] = l_pp[j] + r_pp[j - 1];
+                }
+            }
+            return E;
+        };
+
+        auto thomas = [&](const double* g, double* z)
+        {
+            z[0] = 0.0;
+            z[n_seg] = 0.0;
+            z[1] = g[1];
+            for (int k = 2; k <= m; ++k)
+                z[k] = g[k] + kRhidenThomasMult[k - 1] * z[k - 1];
+            z[m] *= kRhidenThomasMult[m];
+            for (int k = m - 1; k >= 1; --k)
+                z[k] = kRhidenThomasMult[k] * (z[k] + z[k + 1]);
+        };
+
+        double E_cur = eval_eg(tp, pp, gt, gp);
+        thomas(gt, zt);
+        thomas(gp, zp);
+        double gz_cur = 0.0, g2_cur = 0.0;
+        for (int j = 1; j < n_seg; ++j)
+        {
+            dt[j] = -zt[j];
+            dp[j] = -zp[j];
+            gz_cur += gt[j] * zt[j] + gp[j] * zp[j];
+            g2_cur += gt[j] * gt[j] + gp[j] * gp[j];
+        }
+        dt[0] = dp[0] = dt[n_seg] = dp[n_seg] = 0.0;
+
+        const double tm = 0.5 * (tp[0] + tp[n_seg]);
+        const double pm = 0.5 * (pp[0] + pp[n_seg]);
+        double step = 0.5 * (1.0 + 0.5 * (ac2 + ah2) * (tm * tm + pm * pm));
+        if (step > 8.0) step = 8.0;
+        double dg_prev = -gz_cur;
+        tr_t[0] = tp[0]; tr_p[0] = pp[0];
+        tr_t[n_seg] = tp[n_seg]; tr_p[n_seg] = pp[n_seg];
+
+        for (int iter = 0; iter < 60 && g2_cur > 1e-16 && gz_cur > 1e-22; ++iter)
+        {
+            double dg = 0.0;
+            for (int j = 1; j < n_seg; ++j)
+                dg += gt[j] * dt[j] + gp[j] * dp[j];
+            bool steepest = (iter == 0);
+            if (dg >= 0.0)
+            {
+                for (int j = 1; j < n_seg; ++j) { dt[j] = -zt[j]; dp[j] = -zp[j]; }
+                dg = -gz_cur;
+                steepest = true;
+            }
+            if (iter > 0)
+            {
+                double ratio = (dg < -1e-24) ? (dg_prev / dg) : 1.0;
+                if (ratio < 0.25) ratio = 0.25;
+                else if (ratio > 3.0) ratio = 3.0;
+                step *= ratio;
+                if (step < 1e-6) step = 0.5;
+                else if (step > 32.0) step = 32.0;
+            }
+
+            bool accepted = false;
+            double E_new = E_cur;
+            for (int attempt = 0; attempt < 2 && !accepted; ++attempt)
+            {
+                for (int ls = 0; ls < 16; ++ls)
+                {
+                    for (int j = 1; j < n_seg; ++j)
+                    {
+                        tr_t[j] = tp[j] + step * dt[j];
+                        tr_p[j] = pp[j] + step * dp[j];
+                    }
+                    E_new = eval_eg(tr_t, tr_p, NULL, NULL);
+                    if (E_new <= E_cur + 1e-4 * step * dg)
+                    {
+                        accepted = true;
+                        break;
+                    }
+                    step *= 0.45;
+                }
+                if (!accepted && !steepest)
+                {
+                    for (int j = 1; j < n_seg; ++j) { dt[j] = -zt[j]; dp[j] = -zp[j]; }
+                    dg = -gz_cur;
+                    step = 0.5;
+                    steepest = true;
+                }
+                else
+                {
+                    break;
+                }
+            }
+            if (!accepted)
+                break;
+
+            for (int j = 1; j < n_seg; ++j)
+            {
+                tp[j] = tr_t[j];
+                pp[j] = tr_p[j];
+                gt_prev[j] = gt[j];
+                gp_prev[j] = gp[j];
+            }
+            const double dE = E_cur - E_new;
+            E_cur = E_new;
+            eval_eg(tp, pp, gt, gp);
+            thomas(gt, zt);
+            thomas(gp, zp);
+
+            double gz_new = 0.0, num_pr = 0.0, g2_new = 0.0;
+            for (int j = 1; j < n_seg; ++j)
+            {
+                gz_new += gt[j] * zt[j] + gp[j] * zp[j];
+                num_pr += (gt[j] - gt_prev[j]) * zt[j] + (gp[j] - gp_prev[j]) * zp[j];
+                g2_new += gt[j] * gt[j] + gp[j] * gp[j];
+            }
+            const double beta_pr = (gz_cur > 1e-24 && num_pr > 0.0) ? (num_pr / gz_cur) : 0.0;
+            for (int j = 1; j < n_seg; ++j)
+            {
+                dt[j] = -zt[j] + beta_pr * dt[j];
+                dp[j] = -zp[j] + beta_pr * dp[j];
+            }
+            dg_prev = dg;
+            gz_cur  = gz_new;
+            g2_cur  = g2_new;
+            if (dE < 1e-12 * (1.0 + E_cur))
+                break;
+        }
+        _mm256_zeroupper();
+    }
+
+    // Pure SSE2 2-wide FP64 Laplacian-preconditioned Polak-Ribiere NCG for 2-D chromatic geodesic (gamma_i == 0)
+    static void SolveRhidenGeodesic2DSse2(double* tp, double* pp, int n_seg, double ac2, double ah2)
+    {
+        const int m = n_seg - 1;
+        double gt[68], gp[68], gt_prev[68], gp_prev[68];
+        double zt[68], zp[68], dt[68], dp[68];
+        double tr_t[68], tr_p[68];
+        double l_tp[68], r_tp[68], l_pp[68], r_pp[68];
+
+        const __m128d v_half = _mm_set1_pd(0.5);
+        const __m128d v_one  = _mm_set1_pd(1.0);
+        const __m128d v_two  = _mm_set1_pd(2.0);
+        const __m128d v_zero = _mm_setzero_pd();
+        const __m128d v_eps  = _mm_set1_pd(1e-10);
+        const __m128d v_ac2  = _mm_set1_pd(ac2);
+        const __m128d v_ah2  = _mm_set1_pd(ah2);
+        const __m128d v_2ac2 = _mm_set1_pd(2.0 * ac2);
+        const __m128d v_2ah2 = _mm_set1_pd(2.0 * ah2);
+
+        auto eval_eg = [&](const double* ta, const double* pa, double* gto, double* gpo) -> double
+        {
+            __m128d v_E = v_zero;
+            int k = 0;
+            for (; k + 2 <= n_seg; k += 2)
+            {
+                const __m128d atp  = _mm_loadu_pd(ta + k);
+                const __m128d btp  = _mm_loadu_pd(ta + k + 1);
+                const __m128d app  = _mm_loadu_pd(pa + k);
+                const __m128d bpp  = _mm_loadu_pd(pa + k + 1);
+                const __m128d Tp   = _mm_mul_pd(v_half, _mm_add_pd(atp, btp));
+                const __m128d Pp   = _mm_mul_pd(v_half, _mm_add_pd(app, bpp));
+                const __m128d dTp  = _mm_sub_pd(btp, atp);
+                const __m128d dPp  = _mm_sub_pd(bpp, app);
+                const __m128d s2   = _mm_add_pd(_mm_add_pd(_mm_mul_pd(Tp, Tp), _mm_mul_pd(Pp, Pp)), v_eps);
+                const __m128d dot  = _mm_add_pd(_mm_mul_pd(Tp, dTp), _mm_mul_pd(Pp, dPp));
+                const __m128d crs  = _mm_sub_pd(_mm_mul_pd(Tp, dPp), _mm_mul_pd(Pp, dTp));
+                const __m128d invc = _mm_div_pd(v_one, _mm_mul_pd(s2, _mm_add_pd(v_one, _mm_mul_pd(v_ac2, s2))));
+                const __m128d invh = _mm_div_pd(v_one, _mm_mul_pd(s2, _mm_add_pd(v_one, _mm_mul_pd(v_ah2, s2))));
+                const __m128d dot2 = _mm_mul_pd(dot, dot);
+                const __m128d crs2 = _mm_mul_pd(crs, crs);
+                v_E = _mm_add_pd(v_E, _mm_add_pd(_mm_mul_pd(dot2, invc), _mm_mul_pd(crs2, invh)));
+                if (gto)
+                {
+                    const __m128d g_dot   = _mm_mul_pd(_mm_mul_pd(v_two, dot), invc);
+                    const __m128d g_crs   = _mm_mul_pd(_mm_mul_pd(v_two, crs), invh);
+                    const __m128d g_dTp   = _mm_sub_pd(_mm_mul_pd(g_dot, Tp), _mm_mul_pd(g_crs, Pp));
+                    const __m128d g_dPp   = _mm_add_pd(_mm_mul_pd(g_dot, Pp), _mm_mul_pd(g_crs, Tp));
+                    const __m128d d_invc  = _mm_mul_pd(_mm_sub_pd(v_zero, _mm_add_pd(v_one, _mm_mul_pd(v_2ac2, s2))), _mm_mul_pd(invc, invc));
+                    const __m128d d_invh  = _mm_mul_pd(_mm_sub_pd(v_zero, _mm_add_pd(v_one, _mm_mul_pd(v_2ah2, s2))), _mm_mul_pd(invh, invh));
+                    const __m128d two_gs2 = _mm_mul_pd(v_two, _mm_add_pd(_mm_mul_pd(dot2, d_invc), _mm_mul_pd(crs2, d_invh)));
+                    const __m128d h_Tp    = _mm_mul_pd(v_half, _mm_add_pd(_mm_add_pd(_mm_mul_pd(g_dot, dTp), _mm_mul_pd(g_crs, dPp)), _mm_mul_pd(two_gs2, Tp)));
+                    const __m128d h_Pp    = _mm_mul_pd(v_half, _mm_add_pd(_mm_sub_pd(_mm_mul_pd(g_dot, dPp), _mm_mul_pd(g_crs, dTp)), _mm_mul_pd(two_gs2, Pp)));
+                    _mm_storeu_pd(l_tp + k, _mm_sub_pd(h_Tp, g_dTp));
+                    _mm_storeu_pd(r_tp + k, _mm_add_pd(h_Tp, g_dTp));
+                    _mm_storeu_pd(l_pp + k, _mm_sub_pd(h_Pp, g_dPp));
+                    _mm_storeu_pd(r_pp + k, _mm_add_pd(h_Pp, g_dPp));
+                }
+            }
+            double e_arr[2];
+            _mm_storeu_pd(e_arr, v_E);
+            double E = e_arr[0] + e_arr[1];
+            for (; k < n_seg; ++k)
+            {
+                const double Tp   = 0.5 * (ta[k] + ta[k + 1]);
+                const double Pp   = 0.5 * (pa[k] + pa[k + 1]);
+                const double dTp  = ta[k + 1] - ta[k];
+                const double dPp  = pa[k + 1] - pa[k];
+                const double s2   = Tp * Tp + Pp * Pp + 1e-10;
+                const double dot  = Tp * dTp + Pp * dPp;
+                const double crs  = Tp * dPp - Pp * dTp;
+                const double invc = 1.0 / (s2 * (1.0 + ac2 * s2));
+                const double invh = 1.0 / (s2 * (1.0 + ah2 * s2));
+                const double dot2 = dot * dot;
+                const double crs2 = crs * crs;
+                E += dot2 * invc + crs2 * invh;
+                if (gto)
+                {
+                    const double g_dot   = 2.0 * dot * invc;
+                    const double g_crs   = 2.0 * crs * invh;
+                    const double g_dTp   = g_dot * Tp - g_crs * Pp;
+                    const double g_dPp   = g_dot * Pp + g_crs * Tp;
+                    const double d_invc  = -(1.0 + 2.0 * ac2 * s2) * (invc * invc);
+                    const double d_invh  = -(1.0 + 2.0 * ah2 * s2) * (invh * invh);
+                    const double two_gs2 = 2.0 * (dot2 * d_invc + crs2 * d_invh);
+                    const double h_Tp    = 0.5 * (g_dot * dTp + g_crs * dPp + two_gs2 * Tp);
+                    const double h_Pp    = 0.5 * (g_dot * dPp - g_crs * dTp + two_gs2 * Pp);
+                    l_tp[k] = h_Tp - g_dTp;
+                    r_tp[k] = h_Tp + g_dTp;
+                    l_pp[k] = h_Pp - g_dPp;
+                    r_pp[k] = h_Pp + g_dPp;
+                }
+            }
+            if (gto)
+            {
+                gto[0] = gpo[0] = 0.0;
+                gto[n_seg] = gpo[n_seg] = 0.0;
+                for (int j = 1; j < n_seg; ++j)
+                {
+                    gto[j] = l_tp[j] + r_tp[j - 1];
+                    gpo[j] = l_pp[j] + r_pp[j - 1];
+                }
+            }
+            return E;
+        };
+
+        auto thomas = [&](const double* g, double* z)
+        {
+            z[0] = 0.0;
+            z[n_seg] = 0.0;
+            z[1] = g[1];
+            for (int k = 2; k <= m; ++k)
+                z[k] = g[k] + kRhidenThomasMult[k - 1] * z[k - 1];
+            z[m] *= kRhidenThomasMult[m];
+            for (int k = m - 1; k >= 1; --k)
+                z[k] = kRhidenThomasMult[k] * (z[k] + z[k + 1]);
+        };
+
+        double E_cur = eval_eg(tp, pp, gt, gp);
+        thomas(gt, zt);
+        thomas(gp, zp);
+        double gz_cur = 0.0, g2_cur = 0.0;
+        for (int j = 1; j < n_seg; ++j)
+        {
+            dt[j] = -zt[j];
+            dp[j] = -zp[j];
+            gz_cur += gt[j] * zt[j] + gp[j] * zp[j];
+            g2_cur += gt[j] * gt[j] + gp[j] * gp[j];
+        }
+        dt[0] = dp[0] = dt[n_seg] = dp[n_seg] = 0.0;
+
+        const double tm = 0.5 * (tp[0] + tp[n_seg]);
+        const double pm = 0.5 * (pp[0] + pp[n_seg]);
+        double step = 0.5 * (1.0 + 0.5 * (ac2 + ah2) * (tm * tm + pm * pm));
+        if (step > 8.0) step = 8.0;
+        double dg_prev = -gz_cur;
+        tr_t[0] = tp[0]; tr_p[0] = pp[0];
+        tr_t[n_seg] = tp[n_seg]; tr_p[n_seg] = pp[n_seg];
+
+        for (int iter = 0; iter < 60 && g2_cur > 1e-16 && gz_cur > 1e-22; ++iter)
+        {
+            double dg = 0.0;
+            for (int j = 1; j < n_seg; ++j)
+                dg += gt[j] * dt[j] + gp[j] * dp[j];
+            bool steepest = (iter == 0);
+            if (dg >= 0.0)
+            {
+                for (int j = 1; j < n_seg; ++j) { dt[j] = -zt[j]; dp[j] = -zp[j]; }
+                dg = -gz_cur;
+                steepest = true;
+            }
+            if (iter > 0)
+            {
+                double ratio = (dg < -1e-24) ? (dg_prev / dg) : 1.0;
+                if (ratio < 0.25) ratio = 0.25;
+                else if (ratio > 3.0) ratio = 3.0;
+                step *= ratio;
+                if (step < 1e-6) step = 0.5;
+                else if (step > 32.0) step = 32.0;
+            }
+
+            bool accepted = false;
+            double E_new = E_cur;
+            for (int attempt = 0; attempt < 2 && !accepted; ++attempt)
+            {
+                for (int ls = 0; ls < 16; ++ls)
+                {
+                    for (int j = 1; j < n_seg; ++j)
+                    {
+                        tr_t[j] = tp[j] + step * dt[j];
+                        tr_p[j] = pp[j] + step * dp[j];
+                    }
+                    E_new = eval_eg(tr_t, tr_p, NULL, NULL);
+                    if (E_new <= E_cur + 1e-4 * step * dg)
+                    {
+                        accepted = true;
+                        break;
+                    }
+                    step *= 0.45;
+                }
+                if (!accepted && !steepest)
+                {
+                    for (int j = 1; j < n_seg; ++j) { dt[j] = -zt[j]; dp[j] = -zp[j]; }
+                    dg = -gz_cur;
+                    step = 0.5;
+                    steepest = true;
+                }
+                else
+                {
+                    break;
+                }
+            }
+            if (!accepted)
+                break;
+
+            for (int j = 1; j < n_seg; ++j)
+            {
+                tp[j] = tr_t[j];
+                pp[j] = tr_p[j];
+                gt_prev[j] = gt[j];
+                gp_prev[j] = gp[j];
+            }
+            const double dE = E_cur - E_new;
+            E_cur = E_new;
+            eval_eg(tp, pp, gt, gp);
+            thomas(gt, zt);
+            thomas(gp, zp);
+
+            double gz_new = 0.0, num_pr = 0.0, g2_new = 0.0;
+            for (int j = 1; j < n_seg; ++j)
+            {
+                gz_new += gt[j] * zt[j] + gp[j] * zp[j];
+                num_pr += (gt[j] - gt_prev[j]) * zt[j] + (gp[j] - gp_prev[j]) * zp[j];
+                g2_new += gt[j] * gt[j] + gp[j] * gp[j];
+            }
+            const double beta_pr = (gz_cur > 1e-24 && num_pr > 0.0) ? (num_pr / gz_cur) : 0.0;
+            for (int j = 1; j < n_seg; ++j)
+            {
+                dt[j] = -zt[j] + beta_pr * dt[j];
+                dp[j] = -zp[j] + beta_pr * dp[j];
+            }
+            dg_prev = dg;
+            gz_cur  = gz_new;
+            g2_cur  = g2_new;
+            if (dE < 1e-12 * (1.0 + E_cur))
+                break;
+        }
+    }
+
+    // 4-wide AVX2+FMA FP64 4-pt midpoint Riemannian arc-length integrator for BuildRhidenGeodesicRamp (ends with vzeroupper)
+    IMGUI_RHIDEN_AVX2_FN static void RhidenRampArcLengthAvx2(const double* path_u, int total_pts, const RhidenParamsD& p, double* out_arc_s)
+    {
+        out_arc_s[0] = 0.0;
+        const __m256d v_tm      = _mm256_set_pd(0.875, 0.625, 0.375, 0.125);
+        const __m256d v_one     = _mm256_set1_pd(1.0);
+        const __m256d v_eps     = _mm256_set1_pd(1e-10);
+        const __m256d v_min_i   = _mm256_set1_pd(1e-6);
+        const __m256d v_ac2     = _mm256_set1_pd(p.alpha_c * p.alpha_c);
+        const __m256d v_ah2     = _mm256_set1_pd(p.alpha_h * p.alpha_h);
+        const __m256d v_i0sq    = _mm256_set1_pd(kRhidenHuntI0Sq);
+        const __m256d v_inv_ref = _mm256_set1_pd(1.0 / kRhidenHuntRefSq);
+        const bool has_gamma    = (p.gamma_i != 0.0);
+        double acc = 0.0;
+
+        for (int i = 0; i < total_pts - 1; ++i)
+        {
+            const double* a = &path_u[i * 3];
+            const double* b = &path_u[(i + 1) * 3];
+            const double df0 = b[0] - a[0];
+            const double df1 = b[1] - a[1];
+            const double df2 = b[2] - a[2];
+            const double dI  = df0 * (0.25 * kRhidenKItp);
+            const double dt  = df1 * (0.25 * kRhidenKItp);
+            const double dp  = df2 * (0.25 * kRhidenKItp);
+            const double dTp = p.beta * dt + p.shear * dp;
+            const double dPp = dp;
+            const __m256d v_ki_dI_sq = _mm256_set1_pd((p.k_i * dI) * (p.k_i * dI));
+            const __m256d v_dTp      = _mm256_set1_pd(dTp);
+            const __m256d v_dPp      = _mm256_set1_pd(dPp);
+            const __m256d v_tp0      = _mm256_set1_pd(kRhidenKItp * (p.beta * a[1] + p.shear * a[2]));
+            const __m256d v_pp0      = _mm256_set1_pd(kRhidenKItp * a[2]);
+            const __m256d v_dtp_full = _mm256_set1_pd(kRhidenKItp * (p.beta * df1 + p.shear * df2));
+            const __m256d v_dpp_full = _mm256_set1_pd(kRhidenKItp * df2);
+            const __m256d v_Tp  = _mm256_fmadd_pd(v_tm, v_dtp_full, v_tp0);
+            const __m256d v_Pp  = _mm256_fmadd_pd(v_tm, v_dpp_full, v_pp0);
+            const __m256d v_s2  = _mm256_fmadd_pd(v_Pp, v_Pp, _mm256_fmadd_pd(v_Tp, v_Tp, v_eps));
+            const __m256d v_dot = _mm256_fmadd_pd(v_Pp, v_dPp, _mm256_mul_pd(v_Tp, v_dTp));
+            const __m256d v_crs = _mm256_fmsub_pd(v_Tp, v_dPp, _mm256_mul_pd(v_Pp, v_dTp));
+            const __m256d v_dc  = _mm256_mul_pd(v_s2, _mm256_fmadd_pd(v_ac2, v_s2, v_one));
+            const __m256d v_dh  = _mm256_mul_pd(v_s2, _mm256_fmadd_pd(v_ah2, v_s2, v_one));
+            const __m256d v_A   = _mm256_add_pd(_mm256_div_pd(_mm256_mul_pd(v_dot, v_dot), v_dc),
+                                                _mm256_div_pd(_mm256_mul_pd(v_crs, v_crs), v_dh));
+            __m256d v_si2 = v_one;
+            if (has_gamma)
+            {
+                __m256d v_Im = _mm256_fmadd_pd(v_tm, _mm256_set1_pd(df0), _mm256_set1_pd(a[0]));
+                v_Im = _mm256_min_pd(_mm256_max_pd(v_Im, v_min_i), v_one);
+                const __m256d v_base = _mm256_mul_pd(_mm256_fmadd_pd(v_Im, v_Im, v_i0sq), v_inv_ref);
+                v_si2 = RhidenPowPosPdAvx2(v_base, p.gamma_i);
+            }
+            const __m256d v_ds = _mm256_sqrt_pd(_mm256_fmadd_pd(v_si2, v_A, v_ki_dI_sq));
+            alignas(32) double ds_arr[4];
+            _mm256_store_pd(ds_arr, v_ds);
+            acc += (ds_arr[0] + ds_arr[1]) + (ds_arr[2] + ds_arr[3]);
+            out_arc_s[i + 1] = acc;
+        }
+        _mm256_zeroupper();
+    }
+
+    // Pure SSE2 2-wide FP64 4-pt midpoint Riemannian arc-length integrator for BuildRhidenGeodesicRamp
+    static void RhidenRampArcLengthSse2(const double* path_u, int total_pts, const RhidenParamsD& p, double* out_arc_s)
+    {
+        out_arc_s[0] = 0.0;
+        const __m128d v_tm0     = _mm_set_pd(0.375, 0.125);
+        const __m128d v_tm1     = _mm_set_pd(0.875, 0.625);
+        const __m128d v_one     = _mm_set1_pd(1.0);
+        const __m128d v_eps     = _mm_set1_pd(1e-10);
+        const __m128d v_min_i   = _mm_set1_pd(1e-6);
+        const __m128d v_ac2     = _mm_set1_pd(p.alpha_c * p.alpha_c);
+        const __m128d v_ah2     = _mm_set1_pd(p.alpha_h * p.alpha_h);
+        const __m128d v_i0sq    = _mm_set1_pd(kRhidenHuntI0Sq);
+        const __m128d v_inv_ref = _mm_set1_pd(1.0 / kRhidenHuntRefSq);
+        const __m128d v_gi      = _mm_set1_pd(p.gamma_i);
+        const bool has_gamma    = (p.gamma_i != 0.0);
+        double acc = 0.0;
+
+        for (int i = 0; i < total_pts - 1; ++i)
+        {
+            const double* a = &path_u[i * 3];
+            const double* b = &path_u[(i + 1) * 3];
+            const double df0 = b[0] - a[0];
+            const double df1 = b[1] - a[1];
+            const double df2 = b[2] - a[2];
+            const double dI  = df0 * (0.25 * kRhidenKItp);
+            const double dt  = df1 * (0.25 * kRhidenKItp);
+            const double dp  = df2 * (0.25 * kRhidenKItp);
+            const double dTp = p.beta * dt + p.shear * dp;
+            const double dPp = dp;
+            const __m128d v_ki_dI_sq = _mm_set1_pd((p.k_i * dI) * (p.k_i * dI));
+            const __m128d v_dTp      = _mm_set1_pd(dTp);
+            const __m128d v_dPp      = _mm_set1_pd(dPp);
+            const __m128d v_tp0      = _mm_set1_pd(kRhidenKItp * (p.beta * a[1] + p.shear * a[2]));
+            const __m128d v_pp0      = _mm_set1_pd(kRhidenKItp * a[2]);
+            const __m128d v_dtp_full = _mm_set1_pd(kRhidenKItp * (p.beta * df1 + p.shear * df2));
+            const __m128d v_dpp_full = _mm_set1_pd(kRhidenKItp * df2);
+            const __m128d v_a0       = _mm_set1_pd(a[0]);
+            const __m128d v_df0      = _mm_set1_pd(df0);
+
+            auto eval2 = [&](__m128d v_tm) -> __m128d
+            {
+                const __m128d v_Tp  = _mm_add_pd(v_tp0, _mm_mul_pd(v_tm, v_dtp_full));
+                const __m128d v_Pp  = _mm_add_pd(v_pp0, _mm_mul_pd(v_tm, v_dpp_full));
+                const __m128d v_s2  = _mm_add_pd(_mm_add_pd(_mm_mul_pd(v_Tp, v_Tp), _mm_mul_pd(v_Pp, v_Pp)), v_eps);
+                const __m128d v_dot = _mm_add_pd(_mm_mul_pd(v_Tp, v_dTp), _mm_mul_pd(v_Pp, v_dPp));
+                const __m128d v_crs = _mm_sub_pd(_mm_mul_pd(v_Tp, v_dPp), _mm_mul_pd(v_Pp, v_dTp));
+                const __m128d v_dc  = _mm_mul_pd(v_s2, _mm_add_pd(v_one, _mm_mul_pd(v_ac2, v_s2)));
+                const __m128d v_dh  = _mm_mul_pd(v_s2, _mm_add_pd(v_one, _mm_mul_pd(v_ah2, v_s2)));
+                const __m128d v_A   = _mm_add_pd(_mm_div_pd(_mm_mul_pd(v_dot, v_dot), v_dc),
+                                                 _mm_div_pd(_mm_mul_pd(v_crs, v_crs), v_dh));
+                __m128d v_si2 = v_one;
+                if (has_gamma)
+                {
+                    __m128d v_Im = _mm_add_pd(v_a0, _mm_mul_pd(v_tm, v_df0));
+                    v_Im = _mm_min_pd(_mm_max_pd(v_Im, v_min_i), v_one);
+                    const __m128d v_base = _mm_mul_pd(_mm_add_pd(_mm_mul_pd(v_Im, v_Im), v_i0sq), v_inv_ref);
+                    v_si2 = RhidenExp2PdSse2(_mm_mul_pd(v_gi, RhidenLog2PosPdSse2(v_base)));
+                }
+                return _mm_sqrt_pd(_mm_add_pd(v_ki_dI_sq, _mm_mul_pd(v_si2, v_A)));
+            };
+            const __m128d v_sum = _mm_add_pd(eval2(v_tm0), eval2(v_tm1));
+            double ds_arr[2];
+            _mm_storeu_pd(ds_arr, v_sum);
+            acc += ds_arr[0] + ds_arr[1];
+            out_arc_s[i + 1] = acc;
+        }
+    }
+
+    // 8-wide AVX2+FMA batch LUT decoder for BuildRhidenGeodesicRamp (PQ_inv10 + l2s + U32 pack, exact FP64 OOG fallback, ends with vzeroupper)
+    IMGUI_RHIDEN_AVX2_FN static void RhidenRampDecodeBatchAvx2(
+        const float* u0, const float* u1, const float* u2, const float* al, int count,
+        const RhidenBoundaryAtlas& at, ImVec4* out_cf, ImU32* out_c32)
+    {
+        const __m256 vzero    = _mm256_setzero_ps();
+        const __m256 vone     = _mm256_set1_ps(1.0f);
+        const __m256 v_pq_max = _mm256_set1_ps(0.5827f);
+        const __m256 v_lo_tol = _mm256_set1_ps(-1e-5f);
+        const __m256 v_hi_tol = _mm256_set1_ps(1.00001f);
+        const __m256 v255     = _mm256_set1_ps(255.0f);
+        const __m256 v05      = _mm256_set1_ps(0.5f);
+        const __m256 v_m01 = _mm256_set1_ps(static_cast<float>(kRhidenItpToLmsp[0][1]));
+        const __m256 v_m02 = _mm256_set1_ps(static_cast<float>(kRhidenItpToLmsp[0][2]));
+        const __m256 v_m11 = _mm256_set1_ps(static_cast<float>(kRhidenItpToLmsp[1][1]));
+        const __m256 v_m12 = _mm256_set1_ps(static_cast<float>(kRhidenItpToLmsp[1][2]));
+        const __m256 v_m21 = _mm256_set1_ps(static_cast<float>(kRhidenItpToLmsp[2][1]));
+        const __m256 v_m22 = _mm256_set1_ps(static_cast<float>(kRhidenItpToLmsp[2][2]));
+        const __m256 v_r0  = _mm256_set1_ps(static_cast<float>(kRhidenLms2100ToSrgb[0][0]));
+        const __m256 v_r1  = _mm256_set1_ps(static_cast<float>(kRhidenLms2100ToSrgb[0][1]));
+        const __m256 v_r2  = _mm256_set1_ps(static_cast<float>(kRhidenLms2100ToSrgb[0][2]));
+        const __m256 v_g0  = _mm256_set1_ps(static_cast<float>(kRhidenLms2100ToSrgb[1][0]));
+        const __m256 v_g1  = _mm256_set1_ps(static_cast<float>(kRhidenLms2100ToSrgb[1][1]));
+        const __m256 v_g2  = _mm256_set1_ps(static_cast<float>(kRhidenLms2100ToSrgb[1][2]));
+        const __m256 v_b0  = _mm256_set1_ps(static_cast<float>(kRhidenLms2100ToSrgb[2][0]));
+        const __m256 v_b1  = _mm256_set1_ps(static_cast<float>(kRhidenLms2100ToSrgb[2][1]));
+        const __m256 v_b2  = _mm256_set1_ps(static_cast<float>(kRhidenLms2100ToSrgb[2][2]));
+
+        for (int b = 0; b < count; b += 8)
+        {
+            const int rem = count - b;
+            const int cnt = (rem < 8) ? rem : 8;
+            __m256 vI, vts, vps, vsa;
+            if (cnt == 8)
+            {
+                vI  = _mm256_min_ps(_mm256_max_ps(_mm256_loadu_ps(u0 + b), vzero), vone);
+                vts = _mm256_loadu_ps(u1 + b);
+                vps = _mm256_loadu_ps(u2 + b);
+                vsa = _mm256_min_ps(_mm256_max_ps(_mm256_loadu_ps(al + b), vzero), vone);
+            }
+            else
+            {
+                alignas(32) float t0[8] = { 0 }, t1[8] = { 0 }, t2[8] = { 0 }, ta[8] = { 0 };
+                for (int k = 0; k < cnt; ++k) { t0[k] = u0[b + k]; t1[k] = u1[b + k]; t2[k] = u2[b + k]; ta[k] = al[b + k]; }
+                vI  = _mm256_min_ps(_mm256_max_ps(_mm256_load_ps(t0), vzero), vone);
+                vts = _mm256_load_ps(t1);
+                vps = _mm256_load_ps(t2);
+                vsa = _mm256_min_ps(_mm256_max_ps(_mm256_load_ps(ta), vzero), vone);
+            }
+
+            const __m256 lp = _mm256_fmadd_ps(v_m02, vps, _mm256_fmadd_ps(v_m01, vts, vI));
+            const __m256 mp = _mm256_fmadd_ps(v_m12, vps, _mm256_fmadd_ps(v_m11, vts, vI));
+            const __m256 sp = _mm256_fmadd_ps(v_m22, vps, _mm256_fmadd_ps(v_m21, vts, vI));
+            const __m256 mn_l = _mm256_min_ps(lp, _mm256_min_ps(mp, sp));
+            const __m256 mx_l = _mm256_max_ps(lp, _mm256_max_ps(mp, sp));
+            const __m256 lmsp_ok = _mm256_and_ps(_mm256_cmp_ps(mn_l, vzero, _CMP_GE_OQ), _mm256_cmp_ps(mx_l, v_pq_max, _CMP_LE_OQ));
+
+            const __m256 ql = RhidenPqInv10SdrPsAvx2(_mm256_min_ps(_mm256_max_ps(lp, vzero), v_pq_max));
+            const __m256 qm = RhidenPqInv10SdrPsAvx2(_mm256_min_ps(_mm256_max_ps(mp, vzero), v_pq_max));
+            const __m256 qs = RhidenPqInv10SdrPsAvx2(_mm256_min_ps(_mm256_max_ps(sp, vzero), v_pq_max));
+
+            const __m256 lr = _mm256_fmadd_ps(v_r2, qs, _mm256_fmadd_ps(v_r1, qm, _mm256_mul_ps(v_r0, ql)));
+            const __m256 lg = _mm256_fmadd_ps(v_g2, qs, _mm256_fmadd_ps(v_g1, qm, _mm256_mul_ps(v_g0, ql)));
+            const __m256 lb = _mm256_fmadd_ps(v_b2, qs, _mm256_fmadd_ps(v_b1, qm, _mm256_mul_ps(v_b0, ql)));
+            const __m256 mn_c = _mm256_min_ps(lr, _mm256_min_ps(lg, lb));
+            const __m256 mx_c = _mm256_max_ps(lr, _mm256_max_ps(lg, lb));
+            const __m256 rgb_ok = _mm256_and_ps(lmsp_ok, _mm256_and_ps(_mm256_cmp_ps(mn_c, v_lo_tol, _CMP_GE_OQ), _mm256_cmp_ps(mx_c, v_hi_tol, _CMP_LE_OQ)));
+            const int ok_mask = _mm256_movemask_ps(rgb_ok);
+
+            const __m256 vsr = RhidenLinearToSrgbPsAvx2(lr);
+            const __m256 vsg = RhidenLinearToSrgbPsAvx2(lg);
+            const __m256 vsb = RhidenLinearToSrgbPsAvx2(lb);
+
+            const __m256i ir = _mm256_cvttps_epi32(_mm256_fmadd_ps(vsr, v255, v05));
+            const __m256i ig = _mm256_cvttps_epi32(_mm256_fmadd_ps(vsg, v255, v05));
+            const __m256i ib = _mm256_cvttps_epi32(_mm256_fmadd_ps(vsb, v255, v05));
+            const __m256i ia = _mm256_cvttps_epi32(_mm256_fmadd_ps(vsa, v255, v05));
+            const __m256i vu32 = _mm256_or_si256(
+                _mm256_or_si256(_mm256_slli_epi32(ir, IM_COL32_R_SHIFT), _mm256_slli_epi32(ig, IM_COL32_G_SHIFT)),
+                _mm256_or_si256(_mm256_slli_epi32(ib, IM_COL32_B_SHIFT), _mm256_slli_epi32(ia, IM_COL32_A_SHIFT)));
+
+            alignas(32) float sr[8], sg[8], sb[8], sa[8];
+            _mm256_store_ps(sr, vsr);
+            _mm256_store_ps(sg, vsg);
+            _mm256_store_ps(sb, vsb);
+            _mm256_store_ps(sa, vsa);
+            if (cnt == 8)
+            {
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(out_c32 + b), vu32);
+                for (int k = 0; k < 8; ++k)
+                    out_cf[b + k] = ImVec4(sr[k], sg[k], sb[k], sa[k]);
+            }
+            else
+            {
+                alignas(32) ImU32 c32a[8];
+                _mm256_store_si256(reinterpret_cast<__m256i*>(c32a), vu32);
+                for (int k = 0; k < cnt; ++k)
+                {
+                    out_cf[b + k]  = ImVec4(sr[k], sg[k], sb[k], sa[k]);
+                    out_c32[b + k] = c32a[k];
+                }
+            }
+
+            const int valid_mask = (1 << cnt) - 1;
+            if ((ok_mask & valid_mask) != valid_mask)
+            {
+                _mm256_zeroupper();
+                for (int k = 0; k < cnt; ++k)
+                {
+                    if (((ok_mask >> k) & 1) == 0)
+                    {
+                        const double u_interp[3] = { static_cast<double>(u0[b + k]), static_cast<double>(u1[b + k]), static_cast<double>(u2[b + k]) };
+                        double rn, gn, bn, tau, r, th, r_s, g_s, b_s;
+                        RhidenItpUnitToFermi(u_interp, at.params, tau, r, th);
+                        RhidenContainChartWithLinear(tau, r, th, at, rn, gn, bn);
+                        RhidenLinNits3ToSrgbD(rn, gn, bn, 1.0 / kRhidenYPeak, r_s, g_s, b_s);
+                        const ImVec4 cf(static_cast<float>(r_s), static_cast<float>(g_s), static_cast<float>(b_s), ImClamp(al[b + k], 0.0f, 1.0f));
+                        out_cf[b + k]  = cf;
+                        out_c32[b + k] = ImGui::ColorConvertFloat4ToU32(cf);
+                    }
+                }
+            }
+        }
+        _mm256_zeroupper();
+    }
+
+    // Pure SSE2 4-wide batch LUT decoder for BuildRhidenGeodesicRamp (PQ_inv10 + l2s + U32 pack, exact FP64 OOG fallback)
+    static void RhidenRampDecodeBatchSse2(
+        const float* u0, const float* u1, const float* u2, const float* al, int count,
+        const RhidenBoundaryAtlas& at, ImVec4* out_cf, ImU32* out_c32)
+    {
+        const __m128 vzero    = _mm_setzero_ps();
+        const __m128 vone     = _mm_set1_ps(1.0f);
+        const __m128 v_pq_max = _mm_set1_ps(0.5827f);
+        const __m128 v_lo_tol = _mm_set1_ps(-1e-5f);
+        const __m128 v_hi_tol = _mm_set1_ps(1.00001f);
+        const __m128 v255     = _mm_set1_ps(255.0f);
+        const __m128 v05      = _mm_set1_ps(0.5f);
+        const __m128 v_m01 = _mm_set1_ps(static_cast<float>(kRhidenItpToLmsp[0][1]));
+        const __m128 v_m02 = _mm_set1_ps(static_cast<float>(kRhidenItpToLmsp[0][2]));
+        const __m128 v_m11 = _mm_set1_ps(static_cast<float>(kRhidenItpToLmsp[1][1]));
+        const __m128 v_m12 = _mm_set1_ps(static_cast<float>(kRhidenItpToLmsp[1][2]));
+        const __m128 v_m21 = _mm_set1_ps(static_cast<float>(kRhidenItpToLmsp[2][1]));
+        const __m128 v_m22 = _mm_set1_ps(static_cast<float>(kRhidenItpToLmsp[2][2]));
+        const __m128 v_r0  = _mm_set1_ps(static_cast<float>(kRhidenLms2100ToSrgb[0][0]));
+        const __m128 v_r1  = _mm_set1_ps(static_cast<float>(kRhidenLms2100ToSrgb[0][1]));
+        const __m128 v_r2  = _mm_set1_ps(static_cast<float>(kRhidenLms2100ToSrgb[0][2]));
+        const __m128 v_g0  = _mm_set1_ps(static_cast<float>(kRhidenLms2100ToSrgb[1][0]));
+        const __m128 v_g1  = _mm_set1_ps(static_cast<float>(kRhidenLms2100ToSrgb[1][1]));
+        const __m128 v_g2  = _mm_set1_ps(static_cast<float>(kRhidenLms2100ToSrgb[1][2]));
+        const __m128 v_b0  = _mm_set1_ps(static_cast<float>(kRhidenLms2100ToSrgb[2][0]));
+        const __m128 v_b1  = _mm_set1_ps(static_cast<float>(kRhidenLms2100ToSrgb[2][1]));
+        const __m128 v_b2  = _mm_set1_ps(static_cast<float>(kRhidenLms2100ToSrgb[2][2]));
+
+        for (int b = 0; b < count; b += 4)
+        {
+            const int rem = count - b;
+            const int cnt = (rem < 4) ? rem : 4;
+            __m128 vI, vts, vps, vsa;
+            if (cnt == 4)
+            {
+                vI  = _mm_min_ps(_mm_max_ps(_mm_loadu_ps(u0 + b), vzero), vone);
+                vts = _mm_loadu_ps(u1 + b);
+                vps = _mm_loadu_ps(u2 + b);
+                vsa = _mm_min_ps(_mm_max_ps(_mm_loadu_ps(al + b), vzero), vone);
+            }
+            else
+            {
+                float t0[4] = { 0 }, t1[4] = { 0 }, t2[4] = { 0 }, ta[4] = { 0 };
+                for (int k = 0; k < cnt; ++k) { t0[k] = u0[b + k]; t1[k] = u1[b + k]; t2[k] = u2[b + k]; ta[k] = al[b + k]; }
+                vI  = _mm_min_ps(_mm_max_ps(_mm_loadu_ps(t0), vzero), vone);
+                vts = _mm_loadu_ps(t1);
+                vps = _mm_loadu_ps(t2);
+                vsa = _mm_min_ps(_mm_max_ps(_mm_loadu_ps(ta), vzero), vone);
+            }
+
+            const __m128 lp = _mm_add_ps(vI, _mm_add_ps(_mm_mul_ps(v_m01, vts), _mm_mul_ps(v_m02, vps)));
+            const __m128 mp = _mm_add_ps(vI, _mm_add_ps(_mm_mul_ps(v_m11, vts), _mm_mul_ps(v_m12, vps)));
+            const __m128 sp = _mm_add_ps(vI, _mm_add_ps(_mm_mul_ps(v_m21, vts), _mm_mul_ps(v_m22, vps)));
+            const __m128 mn_l = _mm_min_ps(lp, _mm_min_ps(mp, sp));
+            const __m128 mx_l = _mm_max_ps(lp, _mm_max_ps(mp, sp));
+            const __m128 lmsp_ok = _mm_and_ps(_mm_cmpge_ps(mn_l, vzero), _mm_cmple_ps(mx_l, v_pq_max));
+
+            const __m128 ql = RhidenPqInv10SdrPsSse2(_mm_min_ps(_mm_max_ps(lp, vzero), v_pq_max));
+            const __m128 qm = RhidenPqInv10SdrPsSse2(_mm_min_ps(_mm_max_ps(mp, vzero), v_pq_max));
+            const __m128 qs = RhidenPqInv10SdrPsSse2(_mm_min_ps(_mm_max_ps(sp, vzero), v_pq_max));
+
+            const __m128 lr = _mm_add_ps(_mm_add_ps(_mm_mul_ps(v_r0, ql), _mm_mul_ps(v_r1, qm)), _mm_mul_ps(v_r2, qs));
+            const __m128 lg = _mm_add_ps(_mm_add_ps(_mm_mul_ps(v_g0, ql), _mm_mul_ps(v_g1, qm)), _mm_mul_ps(v_g2, qs));
+            const __m128 lb = _mm_add_ps(_mm_add_ps(_mm_mul_ps(v_b0, ql), _mm_mul_ps(v_b1, qm)), _mm_mul_ps(v_b2, qs));
+            const __m128 mn_c = _mm_min_ps(lr, _mm_min_ps(lg, lb));
+            const __m128 mx_c = _mm_max_ps(lr, _mm_max_ps(lg, lb));
+            const __m128 rgb_ok = _mm_and_ps(lmsp_ok, _mm_and_ps(_mm_cmpge_ps(mn_c, v_lo_tol), _mm_cmple_ps(mx_c, v_hi_tol)));
+            const int ok_mask = _mm_movemask_ps(rgb_ok);
+
+            const __m128 vsr = RhidenLinearToSrgbPsSse2(lr);
+            const __m128 vsg = RhidenLinearToSrgbPsSse2(lg);
+            const __m128 vsb = RhidenLinearToSrgbPsSse2(lb);
+
+            const __m128i ir = _mm_cvttps_epi32(_mm_add_ps(_mm_mul_ps(vsr, v255), v05));
+            const __m128i ig = _mm_cvttps_epi32(_mm_add_ps(_mm_mul_ps(vsg, v255), v05));
+            const __m128i ib = _mm_cvttps_epi32(_mm_add_ps(_mm_mul_ps(vsb, v255), v05));
+            const __m128i ia = _mm_cvttps_epi32(_mm_add_ps(_mm_mul_ps(vsa, v255), v05));
+            const __m128i vu32 = _mm_or_si128(
+                _mm_or_si128(_mm_slli_epi32(ir, IM_COL32_R_SHIFT), _mm_slli_epi32(ig, IM_COL32_G_SHIFT)),
+                _mm_or_si128(_mm_slli_epi32(ib, IM_COL32_B_SHIFT), _mm_slli_epi32(ia, IM_COL32_A_SHIFT)));
+
+            float sr[4], sg[4], sb[4], sa[4];
+            _mm_storeu_ps(sr, vsr);
+            _mm_storeu_ps(sg, vsg);
+            _mm_storeu_ps(sb, vsb);
+            _mm_storeu_ps(sa, vsa);
+            if (cnt == 4)
+            {
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(out_c32 + b), vu32);
+                for (int k = 0; k < 4; ++k)
+                    out_cf[b + k] = ImVec4(sr[k], sg[k], sb[k], sa[k]);
+            }
+            else
+            {
+                ImU32 c32a[4];
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(c32a), vu32);
+                for (int k = 0; k < cnt; ++k)
+                {
+                    out_cf[b + k]  = ImVec4(sr[k], sg[k], sb[k], sa[k]);
+                    out_c32[b + k] = c32a[k];
+                }
+            }
+
+            const int valid_mask = (1 << cnt) - 1;
+            if ((ok_mask & valid_mask) != valid_mask)
+            {
+                for (int k = 0; k < cnt; ++k)
+                {
+                    if (((ok_mask >> k) & 1) == 0)
+                    {
+                        const double u_interp[3] = { static_cast<double>(u0[b + k]), static_cast<double>(u1[b + k]), static_cast<double>(u2[b + k]) };
+                        double rn, gn, bn, tau, r, th, r_s, g_s, b_s;
+                        RhidenItpUnitToFermi(u_interp, at.params, tau, r, th);
+                        RhidenContainChartWithLinear(tau, r, th, at, rn, gn, bn);
+                        RhidenLinNits3ToSrgbD(rn, gn, bn, 1.0 / kRhidenYPeak, r_s, g_s, b_s);
+                        const ImVec4 cf(static_cast<float>(r_s), static_cast<float>(g_s), static_cast<float>(b_s), ImClamp(al[b + k], 0.0f, 1.0f));
+                        out_cf[b + k]  = cf;
+                        out_c32[b + k] = ImGui::ColorConvertFloat4ToU32(cf);
+                    }
+                }
+            }
+        }
+    }
+#endif
+
+#if !IMGUI_RHIDEN_X64_SIMD
+    inline void RhidenGeodesicQuad8(const double ua[3], const double diff[3], const RhidenParamsD& p, bool const_I, double const_si2, double s_cum[9])
+    {
+        constexpr double kInvQuad = 0.125;
+        const double dI  = diff[0] * kInvQuad * kRhidenKItp;
+        const double dt  = diff[1] * kInvQuad * kRhidenKItp;
+        const double dp  = diff[2] * kInvQuad * kRhidenKItp;
+        const double dTp = p.beta * dt + p.shear * dp;
+        const double dPp = dp;
+        const double ki_dI_sq = (p.k_i * dI) * (p.k_i * dI);
+        const double ac2 = p.alpha_c * p.alpha_c;
+        const double ah2 = p.alpha_h * p.alpha_h;
+        s_cum[0] = 0.0;
+        for (int i = 0; i < 8; ++i)
+        {
+            const double tm = (static_cast<double>(i) + 0.5) * kInvQuad;
+            const double ts = (ua[1] + tm * diff[1]) * kRhidenKItp;
+            const double ps = (ua[2] + tm * diff[2]) * kRhidenKItp;
+            const double Tp = p.beta * ts + p.shear * ps;
+            const double Pp = ps;
+            const double s2 = Tp * Tp + Pp * Pp + 1e-10;
+            const double dot_sd = Tp * dTp + Pp * dPp;
+            const double cross_sd = Tp * dPp - Pp * dTp;
+            const double A = (dot_sd * dot_sd) / (s2 * (1.0 + ac2 * s2)) + (cross_sd * cross_sd) / (s2 * (1.0 + ah2 * s2));
+            double si2 = const_si2;
+            if (!const_I)
+            {
+                const double Im = RhidenClamp(ua[0] + tm * diff[0], 1e-6, 1.0);
+                si2 = RhidenPowPosD((Im * Im + kRhidenHuntI0Sq) * (1.0 / kRhidenHuntRefSq), p.gamma_i);
+            }
+            s_cum[i + 1] = s_cum[i] + sqrt(ki_dI_sq + si2 * A);
+        }
+    }
+#endif
+
     // Exact 1-D 3-D warped-product Riemannian geodesic solver between two unit-ITP endpoints (N segments)
     // Minimizes E[u] = sum_k g((u_k + u_{k+1})/2)(u_{k+1} - u_k) via Polak-Ribiere NCG + Armijo backtracking.
     inline void SolveRhidenGeodesicSegment3D(const double u_a[3], const double u_b[3], const RhidenParamsD& p, int n_seg, double* out_u_pts)
     {
+#if IMGUI_RHIDEN_X64_SIMD
+        // Fast exact decoupled 2-D chromatic-slice solver when gamma_i == 0 (I_k is strictly linear;
+        // Laplacian-preconditioned SoA PCG solves (Tp, Pp) in ~10-15 iters vs ~80-120 unpreconditioned NCG iters).
+        if (p.gamma_i == 0.0 && n_seg >= 2 && n_seg <= 64)
+        {
+            const double Tp_a = kRhidenKItp * (p.beta * u_a[1] + p.shear * u_a[2]);
+            const double Pp_a = kRhidenKItp * u_a[2];
+            const double Tp_b = kRhidenKItp * (p.beta * u_b[1] + p.shear * u_b[2]);
+            const double Pp_b = kRhidenKItp * u_b[2];
+            const double inv_n = 1.0 / static_cast<double>(n_seg);
+            const double dTp_ab = Tp_b - Tp_a;
+            const double dPp_ab = Pp_b - Pp_a;
+            if (dTp_ab * dTp_ab + dPp_ab * dPp_ab <= 1e-18)
+            {
+                for (int k = 0; k <= n_seg; ++k)
+                {
+                    const double t = static_cast<double>(k) * inv_n;
+                    out_u_pts[k * 3 + 0] = (1.0 - t) * u_a[0] + t * u_b[0];
+                    out_u_pts[k * 3 + 1] = (1.0 - t) * u_a[1] + t * u_b[1];
+                    out_u_pts[k * 3 + 2] = (1.0 - t) * u_a[2] + t * u_b[2];
+                }
+                return;
+            }
+            const double ac = p.alpha_c;
+            const double inv_ac = 1.0 / ac;
+            const double sa = sqrt(Tp_a * Tp_a + Pp_a * Pp_a);
+            const double sb = sqrt(Tp_b * Tp_b + Pp_b * Pp_b);
+            const double ka = (sa > 1e-12) ? (RhidenAsinhPosD(ac * sa) * inv_ac / sa) : 0.0;
+            const double kb = (sb > 1e-12) ? (RhidenAsinhPosD(ac * sb) * inv_ac / sb) : 0.0;
+            const double xa = Tp_a * ka, ya = Pp_a * ka;
+            const double xb = Tp_b * kb, yb = Pp_b * kb;
+
+            alignas(32) double tp[68];
+            alignas(32) double pp[68];
+            tp[0] = Tp_a; pp[0] = Pp_a;
+            tp[n_seg] = Tp_b; pp[n_seg] = Pp_b;
+            for (int k = 1; k < n_seg; ++k)
+            {
+                const double t  = static_cast<double>(k) * inv_n;
+                const double xk = (1.0 - t) * xa + t * xb;
+                const double yk = (1.0 - t) * ya + t * yb;
+                const double rk = sqrt(xk * xk + yk * yk);
+                if (rk > 1e-12)
+                {
+                    const double sk = RhidenSinhPosD(RhidenClamp(ac * rk, 0.0, kRhidenSinhClamp)) * inv_ac;
+                    const double ratio = sk / rk;
+                    tp[k] = xk * ratio;
+                    pp[k] = yk * ratio;
+                }
+                else
+                {
+                    tp[k] = 0.0;
+                    pp[k] = 0.0;
+                }
+            }
+            if (RhidenHasAvx2Fma())
+                SolveRhidenGeodesic2DAvx2(tp, pp, n_seg, p.alpha_c * p.alpha_c, p.alpha_h * p.alpha_h);
+            else
+                SolveRhidenGeodesic2DSse2(tp, pp, n_seg, p.alpha_c * p.alpha_c, p.alpha_h * p.alpha_h);
+
+            const double inv_k    = 1.0 / kRhidenKItp;
+            const double inv_beta = 1.0 / p.beta;
+            out_u_pts[0] = u_a[0]; out_u_pts[1] = u_a[1]; out_u_pts[2] = u_a[2];
+            out_u_pts[n_seg * 3 + 0] = u_b[0]; out_u_pts[n_seg * 3 + 1] = u_b[1]; out_u_pts[n_seg * 3 + 2] = u_b[2];
+            for (int k = 1; k < n_seg; ++k)
+            {
+                const double t  = static_cast<double>(k) * inv_n;
+                const double ps = pp[k] * inv_k;
+                out_u_pts[k * 3 + 0] = (1.0 - t) * u_a[0] + t * u_b[0];
+                out_u_pts[k * 3 + 1] = (tp[k] * inv_k - p.shear * ps) * inv_beta;
+                out_u_pts[k * 3 + 2] = ps;
+            }
+            return;
+        }
+#endif
         // Warm-start along Fermi straight chord (stays well inside gamut)
         double tau_a, r_a, th_a, tau_b, r_b, th_b;
         RhidenItpUnitToFermi(u_a, p, tau_a, r_a, th_a);
@@ -4486,6 +7092,11 @@ namespace
 
         auto eval_energy_grad = [&](const double* pts, double* grad_out) -> double
         {
+#if IMGUI_RHIDEN_X64_SIMD
+            if (RhidenHasAvx2Fma())
+                return RhidenGeodesicEnergyGradAvx2(pts, n_seg, p, grad_out);
+            return RhidenGeodesicEnergyGradSse2(pts, n_seg, p, grad_out);
+#else
             if (grad_out)
                 memset(grad_out, 0, sizeof(double) * static_cast<size_t>((n_seg + 1) * 3));
             double E = 0.0;
@@ -4512,6 +7123,7 @@ namespace
                 grad_out[n_seg * 3 + 0] = grad_out[n_seg * 3 + 1] = grad_out[n_seg * 3 + 2] = 0.0;
             }
             return E;
+#endif
         };
 
         double E_cur = eval_energy_grad(out_u_pts, g_cur);
@@ -4702,13 +7314,13 @@ ImGui::RGB ImGui::ColorConvertFermitoLinearSRGBContained(const Fermi f, float sr
     double tau = static_cast<double>(f.tau);
     double r   = static_cast<double>(f.r);
     double th  = static_cast<double>(f.theta);
-    RhidenContainChart(tau, r, th, at);
     double rn, gn, bn;
-    RhidenFermiToLinearSrgbNits(tau, r, th, at.params, rn, gn, bn);
+    RhidenContainChartWithLinear(tau, r, th, at, rn, gn, bn);
+    constexpr double inv_peak = 1.0 / kRhidenYPeak;
     return {
-        static_cast<float>(RhidenClamp(rn / kRhidenYPeak, 0.0, 1.0)),
-        static_cast<float>(RhidenClamp(gn / kRhidenYPeak, 0.0, 1.0)),
-        static_cast<float>(RhidenClamp(bn / kRhidenYPeak, 0.0, 1.0)),
+        static_cast<float>(RhidenClamp(rn * inv_peak, 0.0, 1.0)),
+        static_cast<float>(RhidenClamp(gn * inv_peak, 0.0, 1.0)),
+        static_cast<float>(RhidenClamp(bn * inv_peak, 0.0, 1.0)),
     };
 }
 
@@ -4774,18 +7386,17 @@ float ImGui::ColorRhidenHKBrightness(const ImVec4& col, float k_hk)
 ImGui::RGB ImGui::ColorRhidenContainLinear(RGB linear_srgb, float sr)
 {
     const RhidenBoundaryAtlas& at = GetRhidenAtlasForSurround(sr < 0.0f ? static_cast<double>(g_RhidenGlobalSr) : static_cast<double>(sr));
-    double tau, r, theta;
+    double tau, r, theta, rn, gn, bn;
     RhidenLinearSrgbNitsToFermi(static_cast<double>(linear_srgb.r) * kRhidenYPeak,
                           static_cast<double>(linear_srgb.g) * kRhidenYPeak,
                           static_cast<double>(linear_srgb.b) * kRhidenYPeak,
                           at.params, tau, r, theta);
-    RhidenContainChart(tau, r, theta, at);
-    double rn, gn, bn;
-    RhidenFermiToLinearSrgbNits(tau, r, theta, at.params, rn, gn, bn);
+    RhidenContainChartWithLinear(tau, r, theta, at, rn, gn, bn);
+    constexpr double inv_peak = 1.0 / kRhidenYPeak;
     return {
-        static_cast<float>(RhidenClamp(rn / kRhidenYPeak, 0.0, 1.0)),
-        static_cast<float>(RhidenClamp(gn / kRhidenYPeak, 0.0, 1.0)),
-        static_cast<float>(RhidenClamp(bn / kRhidenYPeak, 0.0, 1.0)),
+        static_cast<float>(RhidenClamp(rn * inv_peak, 0.0, 1.0)),
+        static_cast<float>(RhidenClamp(gn * inv_peak, 0.0, 1.0)),
+        static_cast<float>(RhidenClamp(bn * inv_peak, 0.0, 1.0)),
     };
 }
 
@@ -4796,25 +7407,80 @@ ImGui::RGB ImGui::ColorRhidenContainLinear(RGB linear_srgb, float sr)
 // Reparameterizing lambda along the chord via 8-step exact Rhiden Riemannian JND arc length gives uniform JND speed.
 ImVec4 ImGui::ColorRhidenGeodesicLerp(const ImVec4& col_a, const ImVec4& col_b, float t, float sr)
 {
-    const double tc = RhidenClamp(static_cast<double>(t), 0.0, 1.0);
-    if (tc <= 0.0) return col_a;
-    if (tc >= 1.0) return col_b;
+    const float tc_f = ImClamp(t, 0.0f, 1.0f);
+    if (tc_f <= 0.0f) return col_a;
+    if (tc_f >= 1.0f) return col_b;
     const RhidenBoundaryAtlas& at = GetRhidenAtlasForSurround(sr < 0.0f ? static_cast<double>(g_RhidenGlobalSr) : static_cast<double>(sr));
+#if IMGUI_RHIDEN_X64_SIMD
+    float ua[4], ub[4];
+    _mm_storeu_ps(ua, RhidenSrgbF32ToItpUnitSse2(col_a.x, col_a.y, col_a.z));
+    _mm_storeu_ps(ub, RhidenSrgbF32ToItpUnitSse2(col_b.x, col_b.y, col_b.z));
+    constexpr int kQuad = 8;
+    constexpr float kInvQuad = 0.125f;
+    const float diff[3] = { ub[0] - ua[0], ub[1] - ua[1], ub[2] - ua[2] };
+    const RhidenParamsD& p = at.params;
+    const bool const_I = (p.gamma_i == 0.0) || (fabsf(diff[0]) <= 1e-7f);
+    float const_si2 = 1.0f;
+    if (const_I && p.gamma_i != 0.0)
+    {
+        const float Ic = ImClamp(ua[0], 1e-6f, 1.0f);
+        const float base = (Ic * Ic + static_cast<float>(kRhidenHuntI0Sq)) * static_cast<float>(1.0 / kRhidenHuntRefSq);
+        const_si2 = _mm_cvtss_f32(RhidenExp2PsSse2(_mm_mul_ps(_mm_set1_ps(static_cast<float>(p.gamma_i)), RhidenLog2PosPsSse2(_mm_set1_ps(base)))));
+    }
+    float s_cum[kQuad + 1];
+    RhidenGeodesicQuad8F32Sse2(ua, diff, p, const_I, const_si2, s_cum);
+    float lam = tc_f;
+    const float tot = s_cum[kQuad];
+    if (tot > 1e-7f)
+    {
+        const float target = tc_f * tot;
+        int idx = 0;
+        while (idx + 1 < kQuad && s_cum[idx + 1] < target)
+            ++idx;
+        const float ds = s_cum[idx + 1] - s_cum[idx];
+        const float f  = (ds > 1e-7f) ? ImClamp((target - s_cum[idx]) / ds, 0.0f, 1.0f) : 0.0f;
+        lam = (static_cast<float>(idx) + f) * kInvQuad;
+    }
+    const float u0 = ua[0] + lam * diff[0];
+    const float u1 = ua[1] + lam * diff[1];
+    const float u2 = ua[2] + lam * diff[2];
+    float srgb[3];
+    if (!RhidenItpUnitToRgbFastSse2(u0, u1, u2, true, srgb))
+    {
+        const double u_out[3] = { static_cast<double>(u0), static_cast<double>(u1), static_cast<double>(u2) };
+        double rn, gn, bn, tau, r, th, sr_r, sr_g, sr_b;
+        RhidenItpUnitToFermi(u_out, at.params, tau, r, th);
+        RhidenContainChartWithLinear(tau, r, th, at, rn, gn, bn);
+        RhidenLinNits3ToSrgbD(rn, gn, bn, 1.0 / kRhidenYPeak, sr_r, sr_g, sr_b);
+        srgb[0] = static_cast<float>(sr_r);
+        srgb[1] = static_cast<float>(sr_g);
+        srgb[2] = static_cast<float>(sr_b);
+    }
+    return ImVec4(srgb[0], srgb[1], srgb[2], (1.0f - tc_f) * col_a.w + tc_f * col_b.w);
+#else
+    const double tc = static_cast<double>(tc_f);
+    double rna, gna, bna, rnb, gnb, bnb;
+    RhidenSrgb3ToLinNitsD(col_a.x, col_a.y, col_a.z, kRhidenYPeak, rna, gna, bna);
+    RhidenSrgb3ToLinNitsD(col_b.x, col_b.y, col_b.z, kRhidenYPeak, rnb, gnb, bnb);
     double ua[3], ub[3];
-    RhidenLinearSrgbNitsToItpUnit(RhidenSrgbToLinear(col_a.x) * kRhidenYPeak, RhidenSrgbToLinear(col_a.y) * kRhidenYPeak, RhidenSrgbToLinear(col_a.z) * kRhidenYPeak, ua);
-    RhidenLinearSrgbNitsToItpUnit(RhidenSrgbToLinear(col_b.x) * kRhidenYPeak, RhidenSrgbToLinear(col_b.y) * kRhidenYPeak, RhidenSrgbToLinear(col_b.z) * kRhidenYPeak, ub);
+    RhidenLinearSrgbNitsToItpUnit(rna, gna, bna, ua);
+    RhidenLinearSrgbNitsToItpUnit(rnb, gnb, bnb, ub);
 
     constexpr int kQuad = 8;
-    constexpr double kInvQuad = 1.0 / static_cast<double>(kQuad);
-    const double du[3] = { (ub[0] - ua[0]) * kInvQuad, (ub[1] - ua[1]) * kInvQuad, (ub[2] - ua[2]) * kInvQuad };
-    double s_cum[kQuad + 1];
-    s_cum[0] = 0.0;
-    for (int i = 0; i < kQuad; ++i)
+    constexpr double kInvQuad = 0.125;
+    const double diff[3] = { ub[0] - ua[0], ub[1] - ua[1], ub[2] - ua[2] };
+    const RhidenParamsD& p = at.params;
+    const bool const_I = (p.gamma_i == 0.0) || (fabs(diff[0]) <= 1e-12);
+    double const_si2 = 1.0;
+    if (const_I && p.gamma_i != 0.0)
     {
-        const double tm = (static_cast<double>(i) + 0.5) * kInvQuad;
-        const double um[3] = { ua[0] + tm * (ub[0] - ua[0]), ua[1] + tm * (ub[1] - ua[1]), ua[2] + tm * (ub[2] - ua[2]) };
-        s_cum[i + 1] = s_cum[i] + sqrt(RhidenQuadValGrad(um, du, at.params, NULL, NULL));
+        const double Ic = RhidenClamp(ua[0], 1e-6, 1.0);
+        const_si2 = RhidenPowPosD((Ic * Ic + kRhidenHuntI0Sq) * (1.0 / kRhidenHuntRefSq), p.gamma_i);
     }
+
+    double s_cum[kQuad + 1];
+    RhidenGeodesicQuad8(ua, diff, p, const_I, const_si2, s_cum);
+
     double lam = tc;
     const double tot = s_cum[kQuad];
     if (tot > 1e-12)
@@ -4828,25 +7494,295 @@ ImVec4 ImGui::ColorRhidenGeodesicLerp(const ImVec4& col_a, const ImVec4& col_b, 
         lam = (static_cast<double>(idx) + f) * kInvQuad;
     }
     const double u_out[3] = {
-        ua[0] + lam * (ub[0] - ua[0]),
-        ua[1] + lam * (ub[1] - ua[1]),
-        ua[2] + lam * (ub[2] - ua[2]),
+        ua[0] + lam * diff[0],
+        ua[1] + lam * diff[1],
+        ua[2] + lam * diff[2],
     };
-    double tau, r, th;
-    RhidenItpUnitToFermi(u_out, at.params, tau, r, th);
-    RhidenContainChart(tau, r, th, at);
     double rn, gn, bn;
-    RhidenFermiToLinearSrgbNits(tau, r, th, at.params, rn, gn, bn);
+    RhidenItpUnitToLinearSrgbNits(u_out, rn, gn, bn);
+    if (!RhidenFermiContainsSrgbNits(rn, gn, bn, 1e-5 * kRhidenYPeak))
+    {
+        double tau, r, th;
+        RhidenItpUnitToFermi(u_out, at.params, tau, r, th);
+        RhidenContainChartWithLinear(tau, r, th, at, rn, gn, bn);
+    }
+    double sr_r, sr_g, sr_b;
+    RhidenLinNits3ToSrgbD(rn, gn, bn, 1.0 / kRhidenYPeak, sr_r, sr_g, sr_b);
     return ImVec4(
-        static_cast<float>(RhidenLinearToSrgb(rn / kRhidenYPeak)),
-        static_cast<float>(RhidenLinearToSrgb(gn / kRhidenYPeak)),
-        static_cast<float>(RhidenLinearToSrgb(bn / kRhidenYPeak)),
+        static_cast<float>(sr_r),
+        static_cast<float>(sr_g),
+        static_cast<float>(sr_b),
         static_cast<float>((1.0 - tc) * col_a.w + tc * col_b.w));
+#endif
 }
 
 ImU32 ImGui::ColorRhidenGeodesicLerpU32(ImU32 col_a, ImU32 col_b, float t, float sr)
 {
-    return ColorConvertFloat4ToU32(ColorRhidenGeodesicLerp(ColorConvertU32ToFloat4(col_a), ColorConvertU32ToFloat4(col_b), t, sr));
+    const float tc_f = ImClamp(t, 0.0f, 1.0f);
+    if (tc_f <= 0.0f) return col_a;
+    if (tc_f >= 1.0f) return col_b;
+    const RhidenBoundaryAtlas& at = GetRhidenAtlasForSurround(sr < 0.0f ? static_cast<double>(g_RhidenGlobalSr) : static_cast<double>(sr));
+#if IMGUI_RHIDEN_X64_SIMD
+    const float* lut = RhidenGetSrgbU8LinF32Lut();
+    float ua[4], ub[4];
+    _mm_storeu_ps(ua, RhidenLinSdrF32ToItpUnitSse2(_mm_set_ps(
+        0.0f,
+        lut[(col_a >> IM_COL32_B_SHIFT) & 0xFF],
+        lut[(col_a >> IM_COL32_G_SHIFT) & 0xFF],
+        lut[(col_a >> IM_COL32_R_SHIFT) & 0xFF])));
+    _mm_storeu_ps(ub, RhidenLinSdrF32ToItpUnitSse2(_mm_set_ps(
+        0.0f,
+        lut[(col_b >> IM_COL32_B_SHIFT) & 0xFF],
+        lut[(col_b >> IM_COL32_G_SHIFT) & 0xFF],
+        lut[(col_b >> IM_COL32_R_SHIFT) & 0xFF])));
+    constexpr int kQuad = 8;
+    constexpr float kInvQuad = 0.125f;
+    const float diff[3] = { ub[0] - ua[0], ub[1] - ua[1], ub[2] - ua[2] };
+    const RhidenParamsD& p = at.params;
+    const bool const_I = (p.gamma_i == 0.0) || (fabsf(diff[0]) <= 1e-7f);
+    float const_si2 = 1.0f;
+    if (const_I && p.gamma_i != 0.0)
+    {
+        const float Ic = ImClamp(ua[0], 1e-6f, 1.0f);
+        const float base = (Ic * Ic + static_cast<float>(kRhidenHuntI0Sq)) * static_cast<float>(1.0 / kRhidenHuntRefSq);
+        const_si2 = _mm_cvtss_f32(RhidenExp2PsSse2(_mm_mul_ps(_mm_set1_ps(static_cast<float>(p.gamma_i)), RhidenLog2PosPsSse2(_mm_set1_ps(base)))));
+    }
+    float s_cum[kQuad + 1];
+    RhidenGeodesicQuad8F32Sse2(ua, diff, p, const_I, const_si2, s_cum);
+    float lam = tc_f;
+    const float tot = s_cum[kQuad];
+    if (tot > 1e-7f)
+    {
+        const float target = tc_f * tot;
+        int idx = 0;
+        while (idx + 1 < kQuad && s_cum[idx + 1] < target)
+            ++idx;
+        const float ds = s_cum[idx + 1] - s_cum[idx];
+        const float f  = (ds > 1e-7f) ? ImClamp((target - s_cum[idx]) / ds, 0.0f, 1.0f) : 0.0f;
+        lam = (static_cast<float>(idx) + f) * kInvQuad;
+    }
+    const float u0 = ua[0] + lam * diff[0];
+    const float u1 = ua[1] + lam * diff[1];
+    const float u2 = ua[2] + lam * diff[2];
+    float srgb[3];
+    if (!RhidenItpUnitToRgbFastSse2(u0, u1, u2, true, srgb))
+    {
+        const double u_out[3] = { static_cast<double>(u0), static_cast<double>(u1), static_cast<double>(u2) };
+        double rn, gn, bn, tau, r, th, sr_r, sr_g, sr_b;
+        RhidenItpUnitToFermi(u_out, at.params, tau, r, th);
+        RhidenContainChartWithLinear(tau, r, th, at, rn, gn, bn);
+        RhidenLinNits3ToSrgbD(rn, gn, bn, 1.0 / kRhidenYPeak, sr_r, sr_g, sr_b);
+        srgb[0] = static_cast<float>(sr_r);
+        srgb[1] = static_cast<float>(sr_g);
+        srgb[2] = static_cast<float>(sr_b);
+    }
+    const float aa = static_cast<float>((col_a >> IM_COL32_A_SHIFT) & 0xFF) * (1.0f / 255.0f);
+    const float ab = static_cast<float>((col_b >> IM_COL32_A_SHIFT) & 0xFF) * (1.0f / 255.0f);
+    return RhidenFloat4ToU32Sse2(srgb[0], srgb[1], srgb[2], (1.0f - tc_f) * aa + tc_f * ab);
+#else
+    const double tc = static_cast<double>(tc_f);
+    const double* lut = RhidenGetSrgbU8NitsLut();
+    double ua[3], ub[3];
+    RhidenLinearSrgbNitsToItpUnit(
+        lut[(col_a >> IM_COL32_R_SHIFT) & 0xFF],
+        lut[(col_a >> IM_COL32_G_SHIFT) & 0xFF],
+        lut[(col_a >> IM_COL32_B_SHIFT) & 0xFF], ua);
+    RhidenLinearSrgbNitsToItpUnit(
+        lut[(col_b >> IM_COL32_R_SHIFT) & 0xFF],
+        lut[(col_b >> IM_COL32_G_SHIFT) & 0xFF],
+        lut[(col_b >> IM_COL32_B_SHIFT) & 0xFF], ub);
+
+    constexpr int kQuad = 8;
+    constexpr double kInvQuad = 0.125;
+    const double diff[3] = { ub[0] - ua[0], ub[1] - ua[1], ub[2] - ua[2] };
+    const RhidenParamsD& p = at.params;
+    const bool const_I = (p.gamma_i == 0.0) || (fabs(diff[0]) <= 1e-12);
+    double const_si2 = 1.0;
+    if (const_I && p.gamma_i != 0.0)
+    {
+        const double Ic = RhidenClamp(ua[0], 1e-6, 1.0);
+        const_si2 = RhidenPowPosD((Ic * Ic + kRhidenHuntI0Sq) * (1.0 / kRhidenHuntRefSq), p.gamma_i);
+    }
+
+    double s_cum[kQuad + 1];
+    RhidenGeodesicQuad8(ua, diff, p, const_I, const_si2, s_cum);
+
+    double lam = tc;
+    const double tot = s_cum[kQuad];
+    if (tot > 1e-12)
+    {
+        const double target = tc * tot;
+        int idx = 0;
+        while (idx + 1 < kQuad && s_cum[idx + 1] < target)
+            ++idx;
+        const double ds = s_cum[idx + 1] - s_cum[idx];
+        const double f  = (ds > 1e-12) ? RhidenClamp((target - s_cum[idx]) / ds, 0.0, 1.0) : 0.0;
+        lam = (static_cast<double>(idx) + f) * kInvQuad;
+    }
+    const double u_out[3] = {
+        ua[0] + lam * diff[0],
+        ua[1] + lam * diff[1],
+        ua[2] + lam * diff[2],
+    };
+    double rn, gn, bn;
+    RhidenItpUnitToLinearSrgbNits(u_out, rn, gn, bn);
+    if (!RhidenFermiContainsSrgbNits(rn, gn, bn, 1e-5 * kRhidenYPeak))
+    {
+        double tau, r, th;
+        RhidenItpUnitToFermi(u_out, at.params, tau, r, th);
+        RhidenContainChartWithLinear(tau, r, th, at, rn, gn, bn);
+    }
+    double sr_r, sr_g, sr_b;
+    RhidenLinNits3ToSrgbD(rn, gn, bn, 1.0 / kRhidenYPeak, sr_r, sr_g, sr_b);
+    const double aa = static_cast<double>((col_a >> IM_COL32_A_SHIFT) & 0xFF) * (1.0 / 255.0);
+    const double ab = static_cast<double>((col_b >> IM_COL32_A_SHIFT) & 0xFF) * (1.0 / 255.0);
+    return ColorConvertFloat4ToU32(ImVec4(
+        static_cast<float>(sr_r),
+        static_cast<float>(sr_g),
+        static_cast<float>(sr_b),
+        static_cast<float>((1.0 - tc) * aa + tc * ab)));
+#endif
+}
+
+namespace ImGui
+{
+    // Internal helper used by imgui_draw.cpp::AddRectFilledGeodesic to fill a 1-D geodesic ramp
+    // while computing endpoint ITP conversions and the 8-segment JND arc-length table only ONCE.
+    void RhidenFillGeodesicRamp1D(ImGuiRhidenRamp* out_ramp, const ImVec4& col_a, const ImVec4& col_b, int count, float sr)
+    {
+        if (!out_ramp)
+            return;
+        const int n = ImClamp(count, 2, ImGuiRhidenRamp::kMaxStops);
+        out_ramp->Count = n;
+        out_ramp->TotalJnd = 0.0f;
+        out_ramp->ColorsF[0] = col_a;
+        out_ramp->Colors[0]  = ColorConvertFloat4ToU32(col_a);
+        out_ramp->ColorsF[n - 1] = col_b;
+        out_ramp->Colors[n - 1]  = ColorConvertFloat4ToU32(col_b);
+        if (n <= 2)
+            return;
+
+        const RhidenBoundaryAtlas& at = GetRhidenAtlasForSurround(sr < 0.0f ? static_cast<double>(g_RhidenGlobalSr) : static_cast<double>(sr));
+#if IMGUI_RHIDEN_X64_SIMD
+        float ua[4], ub[4];
+        _mm_storeu_ps(ua, RhidenSrgbF32ToItpUnitSse2(col_a.x, col_a.y, col_a.z));
+        _mm_storeu_ps(ub, RhidenSrgbF32ToItpUnitSse2(col_b.x, col_b.y, col_b.z));
+        constexpr int kQuad = 8;
+        constexpr float kInvQuad = 0.125f;
+        const float diff[3] = { ub[0] - ua[0], ub[1] - ua[1], ub[2] - ua[2] };
+        const RhidenParamsD& p = at.params;
+        const bool const_I = (p.gamma_i == 0.0) || (fabsf(diff[0]) <= 1e-7f);
+        float const_si2 = 1.0f;
+        if (const_I && p.gamma_i != 0.0)
+        {
+            const float Ic = ImClamp(ua[0], 1e-6f, 1.0f);
+            const float base = (Ic * Ic + static_cast<float>(kRhidenHuntI0Sq)) * static_cast<float>(1.0 / kRhidenHuntRefSq);
+            const_si2 = _mm_cvtss_f32(RhidenExp2PsSse2(_mm_mul_ps(_mm_set1_ps(static_cast<float>(p.gamma_i)), RhidenLog2PosPsSse2(_mm_set1_ps(base)))));
+        }
+        float s_cum[kQuad + 1];
+        RhidenGeodesicQuad8F32Sse2(ua, diff, p, const_I, const_si2, s_cum);
+        const float tot = s_cum[kQuad];
+        out_ramp->TotalJnd = tot;
+
+        const float inv_nm1 = 1.0f / static_cast<float>(n - 1);
+        int cursor = 0;
+        for (int i = 1; i < n - 1; ++i)
+        {
+            const float tc = static_cast<float>(i) * inv_nm1;
+            float lam = tc;
+            if (tot > 1e-7f)
+            {
+                const float target = tc * tot;
+                while (cursor + 1 < kQuad && s_cum[cursor + 1] < target)
+                    ++cursor;
+                const float ds = s_cum[cursor + 1] - s_cum[cursor];
+                const float f  = (ds > 1e-7f) ? ImClamp((target - s_cum[cursor]) / ds, 0.0f, 1.0f) : 0.0f;
+                lam = (static_cast<float>(cursor) + f) * kInvQuad;
+            }
+            const float u0 = ua[0] + lam * diff[0];
+            const float u1 = ua[1] + lam * diff[1];
+            const float u2 = ua[2] + lam * diff[2];
+            float srgb[3];
+            if (!RhidenItpUnitToRgbFastSse2(u0, u1, u2, true, srgb))
+            {
+                const double u_out[3] = { static_cast<double>(u0), static_cast<double>(u1), static_cast<double>(u2) };
+                double rn, gn, bn, tau, r, th, sr_r, sr_g, sr_b;
+                RhidenItpUnitToFermi(u_out, at.params, tau, r, th);
+                RhidenContainChartWithLinear(tau, r, th, at, rn, gn, bn);
+                RhidenLinNits3ToSrgbD(rn, gn, bn, 1.0 / kRhidenYPeak, sr_r, sr_g, sr_b);
+                srgb[0] = static_cast<float>(sr_r);
+                srgb[1] = static_cast<float>(sr_g);
+                srgb[2] = static_cast<float>(sr_b);
+            }
+            const float alpha = (1.0f - tc) * col_a.w + tc * col_b.w;
+            out_ramp->ColorsF[i] = ImVec4(srgb[0], srgb[1], srgb[2], alpha);
+            out_ramp->Colors[i]  = RhidenFloat4ToU32Sse2(srgb[0], srgb[1], srgb[2], alpha);
+        }
+#else
+        double rna, gna, bna, rnb, gnb, bnb;
+        RhidenSrgb3ToLinNitsD(col_a.x, col_a.y, col_a.z, kRhidenYPeak, rna, gna, bna);
+        RhidenSrgb3ToLinNitsD(col_b.x, col_b.y, col_b.z, kRhidenYPeak, rnb, gnb, bnb);
+        double ua[3], ub[3];
+        RhidenLinearSrgbNitsToItpUnit(rna, gna, bna, ua);
+        RhidenLinearSrgbNitsToItpUnit(rnb, gnb, bnb, ub);
+
+        constexpr int kQuad = 8;
+        constexpr double kInvQuad = 0.125;
+        const double diff[3] = { ub[0] - ua[0], ub[1] - ua[1], ub[2] - ua[2] };
+        const RhidenParamsD& p = at.params;
+        const bool const_I = (p.gamma_i == 0.0) || (fabs(diff[0]) <= 1e-12);
+        double const_si2 = 1.0;
+        if (const_I && p.gamma_i != 0.0)
+        {
+            const double Ic = RhidenClamp(ua[0], 1e-6, 1.0);
+            const_si2 = RhidenPowPosD((Ic * Ic + kRhidenHuntI0Sq) * (1.0 / kRhidenHuntRefSq), p.gamma_i);
+        }
+
+        double s_cum[kQuad + 1];
+        RhidenGeodesicQuad8(ua, diff, p, const_I, const_si2, s_cum);
+        const double tot = s_cum[kQuad];
+        out_ramp->TotalJnd = static_cast<float>(tot);
+
+        const double inv_nm1 = 1.0 / static_cast<double>(n - 1);
+        int cursor = 0;
+        for (int i = 1; i < n - 1; ++i)
+        {
+            const double tc = static_cast<double>(i) * inv_nm1;
+            double lam = tc;
+            if (tot > 1e-12)
+            {
+                const double target = tc * tot;
+                while (cursor + 1 < kQuad && s_cum[cursor + 1] < target)
+                    ++cursor;
+                const double ds = s_cum[cursor + 1] - s_cum[cursor];
+                const double f  = (ds > 1e-12) ? RhidenClamp((target - s_cum[cursor]) / ds, 0.0, 1.0) : 0.0;
+                lam = (static_cast<double>(cursor) + f) * kInvQuad;
+            }
+            const double u_out[3] = {
+                ua[0] + lam * diff[0],
+                ua[1] + lam * diff[1],
+                ua[2] + lam * diff[2],
+            };
+            double rn, gn, bn;
+            RhidenItpUnitToLinearSrgbNits(u_out, rn, gn, bn);
+            if (!RhidenFermiContainsSrgbNits(rn, gn, bn, 1e-5 * kRhidenYPeak))
+            {
+                double tau, r, th;
+                RhidenItpUnitToFermi(u_out, at.params, tau, r, th);
+                RhidenContainChartWithLinear(tau, r, th, at, rn, gn, bn);
+            }
+            double sr_r, sr_g, sr_b;
+            RhidenLinNits3ToSrgbD(rn, gn, bn, 1.0 / kRhidenYPeak, sr_r, sr_g, sr_b);
+            const ImVec4 cf(
+                static_cast<float>(sr_r),
+                static_cast<float>(sr_g),
+                static_cast<float>(sr_b),
+                static_cast<float>((1.0 - tc) * col_a.w + tc * col_b.w));
+            out_ramp->ColorsF[i] = cf;
+            out_ramp->Colors[i]  = ColorConvertFloat4ToU32(cf);
+        }
+#endif
+    }
 }
 
 // Shortest-arc constant-chroma polar interpolation in Rhiden Gnomonic (I, s, theta)
@@ -4857,9 +7793,12 @@ ImVec4 ImGui::ColorRhidenPolarLerp(const ImVec4& col_a, const ImVec4& col_b, flo
     if (tc <= 0.0) return col_a;
     if (tc >= 1.0) return col_b;
     const RhidenBoundaryAtlas& at = GetRhidenAtlasForSurround(sr < 0.0f ? static_cast<double>(g_RhidenGlobalSr) : static_cast<double>(sr));
+    double rna, gna, bna, rnb, gnb, bnb;
+    RhidenSrgb3ToLinNitsD(col_a.x, col_a.y, col_a.z, kRhidenYPeak, rna, gna, bna);
+    RhidenSrgb3ToLinNitsD(col_b.x, col_b.y, col_b.z, kRhidenYPeak, rnb, gnb, bnb);
     double ua[3], ub[3];
-    RhidenLinearSrgbNitsToItpUnit(RhidenSrgbToLinear(col_a.x) * kRhidenYPeak, RhidenSrgbToLinear(col_a.y) * kRhidenYPeak, RhidenSrgbToLinear(col_a.z) * kRhidenYPeak, ua);
-    RhidenLinearSrgbNitsToItpUnit(RhidenSrgbToLinear(col_b.x) * kRhidenYPeak, RhidenSrgbToLinear(col_b.y) * kRhidenYPeak, RhidenSrgbToLinear(col_b.z) * kRhidenYPeak, ub);
+    RhidenLinearSrgbNitsToItpUnit(rna, gna, bna, ua);
+    RhidenLinearSrgbNitsToItpUnit(rnb, gnb, bnb, ub);
 
     const double tpa = kRhidenKItp * (at.params.beta * ua[1] + at.params.shear * ua[2]);
     const double ppa = kRhidenKItp * ua[2];
@@ -4884,29 +7823,70 @@ ImVec4 ImGui::ColorRhidenPolarLerp(const ImVec4& col_a, const ImVec4& col_b, flo
     const double si = RhidenHuntScale(I_out, at.params.gamma_i);
     double tau = at.params.k_i * kRhidenKItp * I_out;
     double r   = (si / at.params.alpha_c) * asinh(at.params.alpha_c * s_out);
-    RhidenContainChart(tau, r, th_out, at);
-    double rn, gn, bn;
-    RhidenFermiToLinearSrgbNits(tau, r, th_out, at.params, rn, gn, bn);
+    double rn, gn, bn, sr_r, sr_g, sr_b;
+    RhidenContainChartWithLinear(tau, r, th_out, at, rn, gn, bn);
+    RhidenLinNits3ToSrgbD(rn, gn, bn, 1.0 / kRhidenYPeak, sr_r, sr_g, sr_b);
     return ImVec4(
-        static_cast<float>(RhidenLinearToSrgb(rn / kRhidenYPeak)),
-        static_cast<float>(RhidenLinearToSrgb(gn / kRhidenYPeak)),
-        static_cast<float>(RhidenLinearToSrgb(bn / kRhidenYPeak)),
+        static_cast<float>(sr_r),
+        static_cast<float>(sr_g),
+        static_cast<float>(sr_b),
         static_cast<float>((1.0 - tc) * col_a.w + tc * col_b.w));
 }
 
 // Soft-weighted (a + 0.08) Gnomonic linear-s Rhiden geodesic tint (eliminates sinh-compression greying on colored frosted glass)
 ImVec4 ImGui::ColorRhidenGeodesicTint(const ImVec4& bg_srgb, const ImVec4& tint_srgb, float tint_alpha, float sr)
 {
-    const double al = RhidenClamp(static_cast<double>(tint_alpha), 0.0, 1.0);
-    if (al <= 1e-6)
+    const float al_f = ImClamp(tint_alpha, 0.0f, 1.0f);
+    if (al_f <= 1e-6f)
         return bg_srgb;
     const RhidenBoundaryAtlas& at = GetRhidenAtlasForSurround(sr < 0.0f ? static_cast<double>(g_RhidenGlobalSr) : static_cast<double>(sr));
+#if IMGUI_RHIDEN_X64_SIMD
+    float ub[4], ut[4];
+    _mm_storeu_ps(ub, RhidenSrgbF32ToItpUnitSse2(bg_srgb.x, bg_srgb.y, bg_srgb.z));
+    _mm_storeu_ps(ut, RhidenSrgbF32ToItpUnitSse2(tint_srgb.x, tint_srgb.y, tint_srgb.z));
+    const float i_bg = ImClamp(ub[0], 0.0f, 0.5827f);
+    const float i_tn = ImClamp(ut[0], 0.0f, 0.5827f);
+    float ab_at[4];
+    _mm_storeu_ps(ab_at, RhidenPqInv10SdrPsSse2(_mm_set_ps(0.0f, 0.0f, i_tn, i_bg)));
+    const float ab    = ab_at[0];
+    const float at_n  = ab_at[1];
+    const float A     = (1.0f - al_f) * ab + al_f * at_n;
+    const float wb    = (1.0f - al_f) * (ab + static_cast<float>(kRhidenPoolA0));
+    const float wt    = al_f * (at_n + static_cast<float>(kRhidenPoolA0));
+    const float inv_w = 1.0f / (wb + wt);
+    const float k_f   = static_cast<float>(kRhidenKItp);
+    const float b_f   = static_cast<float>(at.params.beta);
+    const float sh_f  = static_cast<float>(at.params.shear);
+    const float tpb   = k_f * (b_f * ub[1] + sh_f * ub[2]);
+    const float ppb   = k_f * ub[2];
+    const float tpt   = k_f * (b_f * ut[1] + sh_f * ut[2]);
+    const float ppt   = k_f * ut[2];
+    const float tp_out = (wb * tpb + wt * tpt) * inv_w;
+    const float pp_out = (wb * ppb + wt * ppt) * inv_w;
+    const float I_out  = _mm_cvtss_f32(RhidenPqFwdSdrPsSse2(_mm_set_ss(ImClamp(A, 0.0f, 1.0f))));
+    float srgb[3];
+    if (!RhidenGnomonicToRgbFastSse2(I_out, tp_out, pp_out, at.params, true, srgb))
+    {
+        double rn, gn, bn, sr_r, sr_g, sr_b;
+        RhidenContainGnomonicToLinearSrgbNits(static_cast<double>(I_out), static_cast<double>(tp_out), static_cast<double>(pp_out), at, rn, gn, bn);
+        RhidenLinNits3ToSrgbD(rn, gn, bn, 1.0 / kRhidenYPeak, sr_r, sr_g, sr_b);
+        srgb[0] = static_cast<float>(sr_r);
+        srgb[1] = static_cast<float>(sr_g);
+        srgb[2] = static_cast<float>(sr_b);
+    }
+    return ImVec4(srgb[0], srgb[1], srgb[2], bg_srgb.w);
+#else
+    const double al = static_cast<double>(al_f);
+    double rnb, gnb, bnb, rnt, gnt, bnt;
+    RhidenSrgb3ToLinNitsD(bg_srgb.x, bg_srgb.y, bg_srgb.z, kRhidenYPeak, rnb, gnb, bnb);
+    RhidenSrgb3ToLinNitsD(tint_srgb.x, tint_srgb.y, tint_srgb.z, kRhidenYPeak, rnt, gnt, bnt);
     double ub[3], ut[3];
-    RhidenLinearSrgbNitsToItpUnit(RhidenSrgbToLinear(bg_srgb.x) * kRhidenYPeak, RhidenSrgbToLinear(bg_srgb.y) * kRhidenYPeak, RhidenSrgbToLinear(bg_srgb.z) * kRhidenYPeak, ub);
-    RhidenLinearSrgbNitsToItpUnit(RhidenSrgbToLinear(tint_srgb.x) * kRhidenYPeak, RhidenSrgbToLinear(tint_srgb.y) * kRhidenYPeak, RhidenSrgbToLinear(tint_srgb.z) * kRhidenYPeak, ut);
+    RhidenLinearSrgbNitsToItpUnit(rnb, gnb, bnb, ub);
+    RhidenLinearSrgbNitsToItpUnit(rnt, gnt, bnt, ut);
 
-    const double ab   = RhidenPqInvNits(RhidenClamp(ub[0], 0.0, 1.0)) / kRhidenYPeak;
-    const double at_n = RhidenPqInvNits(RhidenClamp(ut[0], 0.0, 1.0)) / kRhidenYPeak;
+    constexpr double inv_peak = 1.0 / kRhidenYPeak;
+    const double ab   = RhidenPqInvNits(RhidenClamp(ub[0], 0.0, 1.0)) * inv_peak;
+    const double at_n = RhidenPqInvNits(RhidenClamp(ut[0], 0.0, 1.0)) * inv_peak;
     const double A    = (1.0 - al) * ab + al * at_n;
     const double wb   = (1.0 - al) * (ab + kRhidenPoolA0);
     const double wt   = al * (at_n + kRhidenPoolA0);
@@ -4920,20 +7900,15 @@ ImVec4 ImGui::ColorRhidenGeodesicTint(const ImVec4& bg_srgb, const ImVec4& tint_
     const double pp_out = (wb * ppb + wt * ppt) * inv_w;
 
     const double I_out = RhidenPqFwdNits(RhidenClamp(A, 0.0, 1.0) * kRhidenYPeak);
-    const double si    = RhidenHuntScale(I_out, at.params.gamma_i);
-    double tau = at.params.k_i * kRhidenKItp * I_out;
-    double r   = (si / at.params.alpha_c) * asinh(at.params.alpha_c * hypot(tp_out, pp_out));
-    double th  = atan2(pp_out, tp_out);
-    if (th < 0.0) th += kRhidenTwoPi;
-    RhidenContainChart(tau, r, th, at);
-
-    double rn, gn, bn;
-    RhidenFermiToLinearSrgbNits(tau, r, th, at.params, rn, gn, bn);
+    double rn, gn, bn, sr_r, sr_g, sr_b;
+    RhidenContainGnomonicToLinearSrgbNits(I_out, tp_out, pp_out, at, rn, gn, bn);
+    RhidenLinNits3ToSrgbD(rn, gn, bn, inv_peak, sr_r, sr_g, sr_b);
     return ImVec4(
-        static_cast<float>(RhidenLinearToSrgb(rn / kRhidenYPeak)),
-        static_cast<float>(RhidenLinearToSrgb(gn / kRhidenYPeak)),
-        static_cast<float>(RhidenLinearToSrgb(bn / kRhidenYPeak)),
+        static_cast<float>(sr_r),
+        static_cast<float>(sr_g),
+        static_cast<float>(sr_b),
         bg_srgb.w);
+#endif
 }
 
 void ImGui::BuildRhidenGeodesicRamp(ImGuiRhidenRamp* out_ramp, const ImVec4* anchor_colors, int anchor_count, int lut_count, float sr)
@@ -4956,15 +7931,21 @@ void ImGui::BuildRhidenGeodesicRamp(ImGuiRhidenRamp* out_ramp, const ImVec4* anc
 
     const RhidenBoundaryAtlas& at = GetRhidenAtlasForSurround(sr < 0.0f ? static_cast<double>(g_RhidenGlobalSr) : static_cast<double>(sr));
     constexpr int kSegPerSpan = 24;
-    const int max_spans = 16;
-    const int n_spans = (anchor_count - 1 < max_spans) ? (anchor_count - 1) : max_spans;
+    constexpr int kMaxSpans = 16;
+    constexpr int kMaxTotalPts = kMaxSpans * kSegPerSpan + 1;
+    const int n_spans = (anchor_count - 1 < kMaxSpans) ? (anchor_count - 1) : kMaxSpans;
     const int total_pts = n_spans * kSegPerSpan + 1;
-    ImVector<double> path_u;
-    ImVector<double> path_a;
-    ImVector<double> arc_s;
-    path_u.resize(total_pts * 3);
-    path_a.resize(total_pts);
-    arc_s.resize(total_pts);
+    double path_u[kMaxTotalPts * 3];
+    double path_a[kMaxTotalPts];
+    double arc_s[kMaxTotalPts];
+
+    double anchors_u[kMaxSpans + 1][3];
+    for (int sp = 0; sp <= n_spans; ++sp)
+    {
+        double rna, gna, bna;
+        RhidenSrgb3ToLinNitsD(anchor_colors[sp].x, anchor_colors[sp].y, anchor_colors[sp].z, kRhidenYPeak, rna, gna, bna);
+        RhidenLinearSrgbNitsToItpUnit(rna, gna, bna, anchors_u[sp]);
+    }
 
     // Solve the chromatic-slice geodesic (gamma_i = 0) so wide-hue ramps never dip lightness I downward via the
     // Hunt dark-shortcut warp, then reparameterize below by the exact full-S_r 3-D Rhiden JND arc length.
@@ -4973,14 +7954,22 @@ void ImGui::BuildRhidenGeodesicRamp(ImGuiRhidenRamp* out_ramp, const ImVec4* anc
     double seg_buf[(kSegPerSpan + 1) * 3];
     for (int sp = 0; sp < n_spans; ++sp)
     {
-        double ua[3], ub[3];
-        RhidenLinearSrgbNitsToItpUnit(RhidenSrgbToLinear(anchor_colors[sp].x) * kRhidenYPeak,
-                                RhidenSrgbToLinear(anchor_colors[sp].y) * kRhidenYPeak,
-                                RhidenSrgbToLinear(anchor_colors[sp].z) * kRhidenYPeak, ua);
-        RhidenLinearSrgbNitsToItpUnit(RhidenSrgbToLinear(anchor_colors[sp + 1].x) * kRhidenYPeak,
-                                RhidenSrgbToLinear(anchor_colors[sp + 1].y) * kRhidenYPeak,
-                                RhidenSrgbToLinear(anchor_colors[sp + 1].z) * kRhidenYPeak, ub);
-        SolveRhidenGeodesicSegment3D(ua, ub, solve_params, kSegPerSpan, seg_buf);
+        const double* ua = anchors_u[sp];
+        const double* ub = anchors_u[sp + 1];
+        const double du0 = ub[0] - ua[0], du1 = ub[1] - ua[1], du2 = ub[2] - ua[2];
+        if (du0 * du0 + du1 * du1 + du2 * du2 <= 1e-18)
+        {
+            for (int k = 0; k <= kSegPerSpan; ++k)
+            {
+                seg_buf[k * 3 + 0] = ua[0];
+                seg_buf[k * 3 + 1] = ua[1];
+                seg_buf[k * 3 + 2] = ua[2];
+            }
+        }
+        else
+        {
+            SolveRhidenGeodesicSegment3D(ua, ub, solve_params, kSegPerSpan, seg_buf);
+        }
         const int k_start = (sp == 0) ? 0 : 1;
         for (int k = k_start; k <= kSegPerSpan; ++k)
         {
@@ -4998,12 +7987,53 @@ void ImGui::BuildRhidenGeodesicRamp(ImGuiRhidenRamp* out_ramp, const ImVec4* anc
     for (int i = 0; i < total_pts; ++i)
     {
         double* pt = &path_u[i * 3];
+        double rn, gn, bn;
+        RhidenItpUnitToLinearSrgbNits(pt, rn, gn, bn);
+        if (RhidenFermiContainsSrgbNits(rn, gn, bn, 1e-5 * kRhidenYPeak))
+            continue;
         double tau, r, th;
         RhidenItpUnitToFermi(pt, at.params, tau, r, th);
+        const double tau_before = tau;
+        const double r_before = r;
         RhidenContainChart(tau, r, th, at);
-        RhidenFermiToItpUnit(tau, r, th, at.params, pt);
+        if (r != r_before || tau != tau_before)
+            RhidenFermiToItpUnit(tau, r, th, at.params, pt);
     }
 
+#if IMGUI_RHIDEN_X64_SIMD
+    if (RhidenHasAvx2Fma())
+        RhidenRampArcLengthAvx2(path_u, total_pts, at.params, arc_s);
+    else
+        RhidenRampArcLengthSse2(path_u, total_pts, at.params, arc_s);
+    const double total_len = arc_s[total_pts - 1];
+    out_ramp->TotalJnd = static_cast<float>(total_len);
+
+    // Reparameterize by exact uniform Rhiden JND arc length (already C^2 star-ray contained above)
+    alignas(32) float lut_u0[ImGuiRhidenRamp::kMaxStops];
+    alignas(32) float lut_u1[ImGuiRhidenRamp::kMaxStops];
+    alignas(32) float lut_u2[ImGuiRhidenRamp::kMaxStops];
+    alignas(32) float lut_al[ImGuiRhidenRamp::kMaxStops];
+    const double inv_lut_m1 = 1.0 / static_cast<double>(lut_count - 1);
+    int cursor = 0;
+    for (int i = 0; i < lut_count; ++i)
+    {
+        const double target_s = (total_len > 1e-12) ? (total_len * static_cast<double>(i) * inv_lut_m1) : 0.0;
+        while (cursor + 1 < total_pts - 1 && arc_s[cursor + 1] < target_s)
+            ++cursor;
+        const double s0 = arc_s[cursor];
+        const double s1 = arc_s[cursor + 1];
+        const double w  = (s1 > s0 + 1e-12) ? RhidenClamp((target_s - s0) / (s1 - s0), 0.0, 1.0) : 0.0;
+        const double omw = 1.0 - w;
+        lut_u0[i] = static_cast<float>(omw * path_u[cursor * 3 + 0] + w * path_u[(cursor + 1) * 3 + 0]);
+        lut_u1[i] = static_cast<float>(omw * path_u[cursor * 3 + 1] + w * path_u[(cursor + 1) * 3 + 1]);
+        lut_u2[i] = static_cast<float>(omw * path_u[cursor * 3 + 2] + w * path_u[(cursor + 1) * 3 + 2]);
+        lut_al[i] = static_cast<float>(omw * path_a[cursor] + w * path_a[cursor + 1]);
+    }
+    if (lut_count >= 8 && RhidenHasAvx2Fma())
+        RhidenRampDecodeBatchAvx2(lut_u0, lut_u1, lut_u2, lut_al, lut_count, at, out_ramp->ColorsF, out_ramp->Colors);
+    else
+        RhidenRampDecodeBatchSse2(lut_u0, lut_u1, lut_u2, lut_al, lut_count, at, out_ramp->ColorsF, out_ramp->Colors);
+#else
     arc_s[0] = 0.0;
     for (int i = 0; i < total_pts - 1; ++i)
     {
@@ -5045,17 +8075,19 @@ void ImGui::BuildRhidenGeodesicRamp(ImGuiRhidenRamp* out_ramp, const ImVec4* anc
         {
             double tau, r, th;
             RhidenItpUnitToFermi(u_interp, at.params, tau, r, th);
-            RhidenContainChart(tau, r, th, at);
-            RhidenFermiToLinearSrgbNits(tau, r, th, at.params, rn, gn, bn);
+            RhidenContainChartWithLinear(tau, r, th, at, rn, gn, bn);
         }
+        double sr_r, sr_g, sr_b;
+        RhidenLinNits3ToSrgbD(rn, gn, bn, 1.0 / kRhidenYPeak, sr_r, sr_g, sr_b);
         const ImVec4 cf(
-            static_cast<float>(RhidenLinearToSrgb(rn / kRhidenYPeak)),
-            static_cast<float>(RhidenLinearToSrgb(gn / kRhidenYPeak)),
-            static_cast<float>(RhidenLinearToSrgb(bn / kRhidenYPeak)),
+            static_cast<float>(sr_r),
+            static_cast<float>(sr_g),
+            static_cast<float>(sr_b),
             static_cast<float>(RhidenClamp(alpha, 0.0, 1.0)));
         out_ramp->ColorsF[i] = cf;
         out_ramp->Colors[i]  = ColorConvertFloat4ToU32(cf);
     }
+#endif
 }
 
 void ImGui::BuildRhidenHealthRamp(ImGuiRhidenRamp* out_ramp, bool pleasantness_mode, float sr)
@@ -5236,40 +8268,56 @@ namespace
         out_vscale = 1.0 + 0.22 * (out_k1 + out_k2) / kOmega;
     }
 
-    inline void RhidenMeshCurlVel(double px, double py, double k1, double k2, double phase, double& out_vx, double& out_vy)
+    inline double RhidenWrapTwoPiD(double x)
     {
-        constexpr double kPi    = 3.14159265358979323846;
-        constexpr double kOmega = kPi / 1.30;
+        return x - kRhidenTwoPi * floor(x * (1.0 / kRhidenTwoPi) + 0.5);
+    }
+
+    inline void RhidenMeshCurlVelFast(double px, double py, double k1, double k2, double g0, double p1, double p2, double& out_vx, double& out_vy)
+    {
+        constexpr double kPi       = 3.14159265358979323846;
+        constexpr double kOmega    = kPi / 1.30;
+        constexpr double kInvOmega = 1.30 / kPi;
+#if IMGUI_RHIDEN_X64_SIMD
+        const float ux   = static_cast<float>(kOmega * (px + 0.15));
+        const float uy   = static_cast<float>(kOmega * (py + 0.15));
+        const float phi1 = static_cast<float>(k1 * px - k2 * py + p1);
+        const float phi2 = static_cast<float>(k2 * px + k1 * py + p2);
+        __m128 vs, vc;
+        RhidenSinCosPsSse2(_mm_set_ps(phi2, phi1, uy, ux), vs, vc);
+        float sa[4], ca[4];
+        _mm_storeu_ps(sa, vs);
+        _mm_storeu_ps(ca, vc);
+        const double sx = sa[0], cx = ca[0];
+        const double sy = sa[1], cy = ca[1];
+        const double s1 = sa[2], c1 = ca[2];
+        const double s2 = sa[3], c2 = ca[3];
+#else
         const double ux = kOmega * (px + 0.15);
         const double uy = kOmega * (py + 0.15);
         const double sx = sin(ux), cx = cos(ux);
         const double sy = sin(uy), cy = cos(uy);
-        const double phi1 = k1 * px - k2 * py + 0.85 * phase;
-        const double phi2 = k2 * px + k1 * py - 0.65 * phase;
-        const double g  = 0.55 * cos(0.55 * phase) + 0.45 * sin(phi1) + 0.30 * cos(phi2);
-        const double gx =  0.45 * k1 * cos(phi1) - 0.30 * k2 * sin(phi2);
-        const double gy = -0.45 * k2 * cos(phi1) - 0.30 * k1 * sin(phi2);
-        const double env = (sx * sy) / kOmega;
+        const double phi1 = k1 * px - k2 * py + p1;
+        const double phi2 = k2 * px + k1 * py + p2;
+        const double s1 = sin(phi1), c1 = cos(phi1);
+        const double s2 = sin(phi2), c2 = cos(phi2);
+#endif
+        const double g  = g0 + 0.45 * s1 + 0.30 * c2;
+        const double gx =  0.45 * k1 * c1 - 0.30 * k2 * s2;
+        const double gy = -0.45 * k2 * c1 - 0.30 * k1 * s2;
+        const double env = (sx * sy) * kInvOmega;
         out_vx =  sx * cy * g + env * gy;
         out_vy = -cx * sy * g - env * gx;
     }
 
-    inline void RhidenMeshAdvectPoint(double px, double py, double amp, double freq, double phase, double beta, double& out_x, double& out_y)
+    inline void RhidenMeshAdvectPointPrepared(double px, double py, double k1, double k2, double h, double g0, double p1, double p2, double& out_x, double& out_y)
     {
-        out_x = px;
-        out_y = py;
-        const double scale_2d = 1.0 - RhidenClamp(beta, 0.0, 1.0);
-        if (amp <= 1e-6 || scale_2d <= 1e-6)
-            return;
-        double k1, k2, L, vscale;
-        RhidenMeshFlowParams(freq, k1, k2, L, vscale);
-        const double h = (0.88 * amp * scale_2d / vscale) * 0.25;
         double x = px, y = py;
         for (int step = 0; step < 4; ++step)
         {
             double vx0, vy0, vx1, vy1;
-            RhidenMeshCurlVel(x, y, k1, k2, phase, vx0, vy0);
-            RhidenMeshCurlVel(x + 0.5 * h * vx0, y + 0.5 * h * vy0, k1, k2, phase, vx1, vy1);
+            RhidenMeshCurlVelFast(x, y, k1, k2, g0, p1, p2, vx0, vy0);
+            RhidenMeshCurlVelFast(x + 0.5 * h * vx0, y + 0.5 * h * vy0, k1, k2, g0, p1, p2, vx1, vy1);
             x += h * vx1;
             y += h * vy1;
         }
@@ -5277,28 +8325,936 @@ namespace
         out_y = RhidenClamp(y, -0.14, 1.14);
     }
 
+    struct RhidenMeshWarpParamsCachePod
+    {
+        double amp, freq, phase;
+        double k1, k2, h, g0, p1, p2;
+        float  amp_f, freq_f, phase_f;
+        float  k1_f, k2_f, h_f, g0_f, p1_f, p2_f;
+        int    valid;
+    };
+    RhidenMeshWarpParamsCachePod g_RhidenMeshWarpCache; // plain .bss POD
+
+    inline void RhidenMeshPrepareWarp(double amp, double freq, double phase,
+                                      double& out_k1, double& out_k2, double& out_h,
+                                      double& out_g0, double& out_p1, double& out_p2)
+    {
+        if (g_RhidenMeshWarpCache.valid &&
+            g_RhidenMeshWarpCache.amp == amp &&
+            g_RhidenMeshWarpCache.freq == freq &&
+            g_RhidenMeshWarpCache.phase == phase)
+        {
+            out_k1 = g_RhidenMeshWarpCache.k1;
+            out_k2 = g_RhidenMeshWarpCache.k2;
+            out_h  = g_RhidenMeshWarpCache.h;
+            out_g0 = g_RhidenMeshWarpCache.g0;
+            out_p1 = g_RhidenMeshWarpCache.p1;
+            out_p2 = g_RhidenMeshWarpCache.p2;
+            return;
+        }
+        double L, vscale;
+        RhidenMeshFlowParams(freq, out_k1, out_k2, L, vscale);
+        (void)vscale;
+        const double t_uv = (0.95 * tanh(2.1 * amp)) / L;
+        out_h  = t_uv * (1.0 / 3.0);
+        out_g0 = 0.55 * cos(0.55 * phase);
+        out_p1 = RhidenWrapTwoPiD(0.85 * phase);
+        out_p2 = RhidenWrapTwoPiD(-0.65 * phase);
+        g_RhidenMeshWarpCache.amp     = amp;
+        g_RhidenMeshWarpCache.freq    = freq;
+        g_RhidenMeshWarpCache.phase   = phase;
+        g_RhidenMeshWarpCache.k1      = out_k1;
+        g_RhidenMeshWarpCache.k2      = out_k2;
+        g_RhidenMeshWarpCache.h       = out_h;
+        g_RhidenMeshWarpCache.g0      = out_g0;
+        g_RhidenMeshWarpCache.p1      = out_p1;
+        g_RhidenMeshWarpCache.p2      = out_p2;
+        g_RhidenMeshWarpCache.amp_f   = static_cast<float>(amp);
+        g_RhidenMeshWarpCache.freq_f  = static_cast<float>(freq);
+        g_RhidenMeshWarpCache.phase_f = static_cast<float>(phase);
+        g_RhidenMeshWarpCache.k1_f    = static_cast<float>(out_k1);
+        g_RhidenMeshWarpCache.k2_f    = static_cast<float>(out_k2);
+        g_RhidenMeshWarpCache.h_f     = static_cast<float>(out_h);
+        g_RhidenMeshWarpCache.g0_f    = static_cast<float>(out_g0);
+        g_RhidenMeshWarpCache.p1_f    = static_cast<float>(out_p1);
+        g_RhidenMeshWarpCache.p2_f    = static_cast<float>(out_p2);
+        g_RhidenMeshWarpCache.valid   = 1;
+    }
+
+    inline void RhidenMeshPrepareWarpF32(float amp, float freq, float phase,
+                                         float& out_k1, float& out_k2, float& out_h,
+                                         float& out_g0, float& out_p1, float& out_p2)
+    {
+        if (g_RhidenMeshWarpCache.valid &&
+            g_RhidenMeshWarpCache.amp_f == amp &&
+            g_RhidenMeshWarpCache.freq_f == freq &&
+            g_RhidenMeshWarpCache.phase_f == phase)
+        {
+            out_k1 = g_RhidenMeshWarpCache.k1_f;
+            out_k2 = g_RhidenMeshWarpCache.k2_f;
+            out_h  = g_RhidenMeshWarpCache.h_f;
+            out_g0 = g_RhidenMeshWarpCache.g0_f;
+            out_p1 = g_RhidenMeshWarpCache.p1_f;
+            out_p2 = g_RhidenMeshWarpCache.p2_f;
+            return;
+        }
+        double k1, k2, h, g0, p1, p2;
+        RhidenMeshPrepareWarp(static_cast<double>(amp), static_cast<double>(freq), static_cast<double>(phase), k1, k2, h, g0, p1, p2);
+        out_k1 = g_RhidenMeshWarpCache.k1_f;
+        out_k2 = g_RhidenMeshWarpCache.k2_f;
+        out_h  = g_RhidenMeshWarpCache.h_f;
+        out_g0 = g_RhidenMeshWarpCache.g0_f;
+        out_p1 = g_RhidenMeshWarpCache.p1_f;
+        out_p2 = g_RhidenMeshWarpCache.p2_f;
+    }
+
+#if IMGUI_RHIDEN_X64_SIMD
+    inline void RhidenMeshWarpUVF32(float u, float v, float amp, float freq, float phase, float& out_x, float& out_y)
+    {
+        out_x = u;
+        out_y = v;
+        if (amp <= 1e-6f)
+            return;
+        float k1, k2, h, g0, p1, p2;
+        RhidenMeshPrepareWarpF32(amp, freq, phase, k1, k2, h, g0, p1, p2);
+        constexpr float kOmega    = 3.14159265358979323846f / 1.30f;
+        constexpr float kInvOmega = 1.30f / 3.14159265358979323846f;
+        const __m128 vax = _mm_set_ps(k2, k1, 0.0f, kOmega);
+        const __m128 vay = _mm_set_ps(k1, -k2, kOmega, 0.0f);
+        const __m128 vac = _mm_set_ps(p2, p1, kOmega * 0.15f, kOmega * 0.15f);
+        const float c045_k1  =  0.45f * k1;
+        const float c030_k2  =  0.30f * k2;
+        const float cm045_k2 = -0.45f * k2;
+        const float c030_k1  =  0.30f * k1;
+        const float h_half   =  0.5f * h;
+
+        auto curl_vel = [&](float px, float py, float& vx, float& vy)
+        {
+            const __m128 ang = _mm_add_ps(_mm_add_ps(_mm_mul_ps(vax, _mm_set1_ps(px)), _mm_mul_ps(vay, _mm_set1_ps(py))), vac);
+            __m128 vs, vc;
+            RhidenSinCosPsSse2(ang, vs, vc);
+            float sa[4], ca[4];
+            _mm_storeu_ps(sa, vs);
+            _mm_storeu_ps(ca, vc);
+            const float g   = g0 + 0.45f * sa[2] + 0.30f * ca[3];
+            const float gx  = c045_k1 * ca[2] - c030_k2 * sa[3];
+            const float gy  = cm045_k2 * ca[2] - c030_k1 * sa[3];
+            const float env = (sa[0] * sa[1]) * kInvOmega;
+            vx =  sa[0] * ca[1] * g + env * gy;
+            vy = -ca[0] * sa[1] * g - env * gx;
+        };
+
+        float x = u, y = v;
+        for (int step = 0; step < 3; ++step)
+        {
+            float vx0, vy0, vx1, vy1;
+            curl_vel(x, y, vx0, vy0);
+            curl_vel(x + h_half * vx0, y + h_half * vy0, vx1, vy1);
+            x += h * vx1;
+            y += h * vy1;
+        }
+        out_x = x;
+        out_y = y;
+    }
+#endif
+
     inline void RhidenMeshWarpUV(double u, double v, double amp, double freq, double phase, double& out_x, double& out_y)
     {
         out_x = u;
         out_y = v;
         if (amp <= 1e-6)
             return;
-        double k1, k2, L, vscale;
-        RhidenMeshFlowParams(freq, k1, k2, L, vscale);
-        // Jacobian-normalized 3-step RK2 curl warp: lush sculpted liquid ribbons with det(DPhi) ~ 1 and zero folding/marbling
-        const double t_uv = (0.95 * tanh(2.1 * amp)) / L;
-        const double h = t_uv / 3.0;
+        double k1, k2, h, g0, p1, p2;
+        RhidenMeshPrepareWarp(amp, freq, phase, k1, k2, h, g0, p1, p2);
         double x = u, y = v;
         for (int step = 0; step < 3; ++step)
         {
             double vx0, vy0, vx1, vy1;
-            RhidenMeshCurlVel(x, y, k1, k2, phase, vx0, vy0);
-            RhidenMeshCurlVel(x + 0.5 * h * vx0, y + 0.5 * h * vy0, k1, k2, phase, vx1, vy1);
+            RhidenMeshCurlVelFast(x, y, k1, k2, g0, p1, p2, vx0, vy0);
+            RhidenMeshCurlVelFast(x + 0.5 * h * vx0, y + 0.5 * h * vy0, k1, k2, g0, p1, p2, vx1, vy1);
             x += h * vx1;
             y += h * vy1;
         }
         out_x = x;
         out_y = y;
+    }
+
+#if IMGUI_RHIDEN_X64_SIMD
+    // Inline AVX2+FMA curl velocity helper (uses shared RhidenSinCosPsAvx2 above)
+    IMGUI_RHIDEN_AVX2_INLINE void RhidenCurlVel8Avx2(
+        __m256 x, __m256 y, __m256 vk1, __m256 vk2, __m256 vg0, __m256 vp1, __m256 vp2,
+        __m256& out_vx, __m256& out_vy)
+    {
+        const __m256 v_omega     = _mm256_set1_ps(3.14159265358979323846f / 1.30f);
+        const __m256 v_inv_omega = _mm256_set1_ps(1.30f / 3.14159265358979323846f);
+        const __m256 v_pad       = _mm256_set1_ps(0.15f);
+        const __m256 v_045       = _mm256_set1_ps(0.45f);
+        const __m256 v_030       = _mm256_set1_ps(0.30f);
+        __m256 sx, cx, sy, cy, s1, c1, s2, c2;
+        RhidenSinCosPsAvx2(_mm256_mul_ps(v_omega, _mm256_add_ps(x, v_pad)), sx, cx);
+        RhidenSinCosPsAvx2(_mm256_mul_ps(v_omega, _mm256_add_ps(y, v_pad)), sy, cy);
+        RhidenSinCosPsAvx2(_mm256_fmadd_ps(vk1, x, _mm256_fnmadd_ps(vk2, y, vp1)), s1, c1);
+        RhidenSinCosPsAvx2(_mm256_fmadd_ps(vk2, x, _mm256_fmadd_ps(vk1, y, vp2)), s2, c2);
+        const __m256 g   = _mm256_fmadd_ps(v_030, c2, _mm256_fmadd_ps(v_045, s1, vg0));
+        const __m256 gx  = _mm256_fnmadd_ps(_mm256_mul_ps(v_030, vk2), s2, _mm256_mul_ps(_mm256_mul_ps(v_045, vk1), c1));
+        const __m256 gy  = _mm256_fnmadd_ps(_mm256_mul_ps(v_030, vk1), s2, _mm256_mul_ps(_mm256_mul_ps(_mm256_set1_ps(-0.45f), vk2), c1));
+        const __m256 env = _mm256_mul_ps(_mm256_mul_ps(sx, sy), v_inv_omega);
+        out_vx = _mm256_fmadd_ps(_mm256_mul_ps(sx, cy), g, _mm256_mul_ps(env, gy));
+        out_vy = _mm256_sub_ps(_mm256_setzero_ps(), _mm256_fmadd_ps(_mm256_mul_ps(cx, sy), g, _mm256_mul_ps(env, gx)));
+    }
+
+    // 8-wide AVX2+FMA RK2 control-point advection for RhidenMeshSolve (ends with vzeroupper)
+    IMGUI_RHIDEN_AVX2_FN static void RhidenMeshAdvectBatchAvx2(
+        const float* base_x, const float* base_y, int n,
+        float k1, float k2, float h, float g0, float p1, float p2, ImVec2* out_pos)
+    {
+        const __m256 vk1  = _mm256_set1_ps(k1);
+        const __m256 vk2  = _mm256_set1_ps(k2);
+        const __m256 vh   = _mm256_set1_ps(h);
+        const __m256 vh2  = _mm256_set1_ps(0.5f * h);
+        const __m256 vg0  = _mm256_set1_ps(g0);
+        const __m256 vp1  = _mm256_set1_ps(p1);
+        const __m256 vp2  = _mm256_set1_ps(p2);
+        const __m256 vlo  = _mm256_set1_ps(-0.14f);
+        const __m256 vhi  = _mm256_set1_ps(1.14f);
+
+        for (int i = 0; i < n; i += 8)
+        {
+            const int rem = n - i;
+            __m256 x, y;
+            if (rem >= 8)
+            {
+                x = _mm256_loadu_ps(base_x + i);
+                y = _mm256_loadu_ps(base_y + i);
+            }
+            else
+            {
+                alignas(32) float tx[8] = { 0 }, ty[8] = { 0 };
+                for (int k = 0; k < rem; ++k) { tx[k] = base_x[i + k]; ty[k] = base_y[i + k]; }
+                x = _mm256_load_ps(tx);
+                y = _mm256_load_ps(ty);
+            }
+            for (int step = 0; step < 4; ++step)
+            {
+                __m256 vx0, vy0, vx1, vy1;
+                RhidenCurlVel8Avx2(x, y, vk1, vk2, vg0, vp1, vp2, vx0, vy0);
+                RhidenCurlVel8Avx2(_mm256_fmadd_ps(vh2, vx0, x), _mm256_fmadd_ps(vh2, vy0, y), vk1, vk2, vg0, vp1, vp2, vx1, vy1);
+                x = _mm256_fmadd_ps(vh, vx1, x);
+                y = _mm256_fmadd_ps(vh, vy1, y);
+            }
+            x = _mm256_min_ps(_mm256_max_ps(x, vlo), vhi);
+            y = _mm256_min_ps(_mm256_max_ps(y, vlo), vhi);
+            if (rem >= 8)
+            {
+                const __m256 lo_xy = _mm256_unpacklo_ps(x, y);
+                const __m256 hi_xy = _mm256_unpackhi_ps(x, y);
+                _mm256_storeu_ps(&out_pos[i + 0].x, _mm256_permute2f128_ps(lo_xy, hi_xy, 0x20));
+                _mm256_storeu_ps(&out_pos[i + 4].x, _mm256_permute2f128_ps(lo_xy, hi_xy, 0x31));
+            }
+            else
+            {
+                alignas(32) float rx[8], ry[8];
+                _mm256_store_ps(rx, x);
+                _mm256_store_ps(ry, y);
+                for (int k = 0; k < rem; ++k)
+                    out_pos[i + k] = ImVec2(rx[k], ry[k]);
+            }
+        }
+        _mm256_zeroupper();
+    }
+
+    inline void RhidenCurlVel4Sse2(
+        __m128 x, __m128 y, __m128 vk1, __m128 vk2, __m128 vg0, __m128 vp1, __m128 vp2,
+        __m128& out_vx, __m128& out_vy)
+    {
+        const __m128 v_omega     = _mm_set1_ps(3.14159265358979323846f / 1.30f);
+        const __m128 v_inv_omega = _mm_set1_ps(1.30f / 3.14159265358979323846f);
+        const __m128 v_pad       = _mm_set1_ps(0.15f);
+        const __m128 v_045       = _mm_set1_ps(0.45f);
+        const __m128 v_030       = _mm_set1_ps(0.30f);
+        __m128 sx, cx, sy, cy, s1, c1, s2, c2;
+        RhidenSinCosPsSse2(_mm_mul_ps(v_omega, _mm_add_ps(x, v_pad)), sx, cx);
+        RhidenSinCosPsSse2(_mm_mul_ps(v_omega, _mm_add_ps(y, v_pad)), sy, cy);
+        RhidenSinCosPsSse2(_mm_add_ps(_mm_sub_ps(_mm_mul_ps(vk1, x), _mm_mul_ps(vk2, y)), vp1), s1, c1);
+        RhidenSinCosPsSse2(_mm_add_ps(_mm_add_ps(_mm_mul_ps(vk2, x), _mm_mul_ps(vk1, y)), vp2), s2, c2);
+        const __m128 g   = _mm_add_ps(vg0, _mm_add_ps(_mm_mul_ps(v_045, s1), _mm_mul_ps(v_030, c2)));
+        const __m128 gx  = _mm_sub_ps(_mm_mul_ps(_mm_mul_ps(v_045, vk1), c1), _mm_mul_ps(_mm_mul_ps(v_030, vk2), s2));
+        const __m128 gy  = _mm_sub_ps(_mm_mul_ps(_mm_mul_ps(_mm_set1_ps(-0.45f), vk2), c1), _mm_mul_ps(_mm_mul_ps(v_030, vk1), s2));
+        const __m128 env = _mm_mul_ps(_mm_mul_ps(sx, sy), v_inv_omega);
+        out_vx = _mm_add_ps(_mm_mul_ps(_mm_mul_ps(sx, cy), g), _mm_mul_ps(env, gy));
+        out_vy = _mm_sub_ps(_mm_setzero_ps(), _mm_add_ps(_mm_mul_ps(_mm_mul_ps(cx, sy), g), _mm_mul_ps(env, gx)));
+    }
+
+    // Pure SSE2 4-wide RK2 control-point advection for RhidenMeshSolve
+    static void RhidenMeshAdvectBatchSse2(
+        const float* base_x, const float* base_y, int n,
+        float k1, float k2, float h, float g0, float p1, float p2, ImVec2* out_pos)
+    {
+        const __m128 vk1 = _mm_set1_ps(k1);
+        const __m128 vk2 = _mm_set1_ps(k2);
+        const __m128 vh  = _mm_set1_ps(h);
+        const __m128 vh2 = _mm_set1_ps(0.5f * h);
+        const __m128 vg0 = _mm_set1_ps(g0);
+        const __m128 vp1 = _mm_set1_ps(p1);
+        const __m128 vp2 = _mm_set1_ps(p2);
+        const __m128 vlo = _mm_set1_ps(-0.14f);
+        const __m128 vhi = _mm_set1_ps(1.14f);
+
+        for (int i = 0; i < n; i += 4)
+        {
+            const int rem = n - i;
+            __m128 x, y;
+            if (rem >= 4)
+            {
+                x = _mm_loadu_ps(base_x + i);
+                y = _mm_loadu_ps(base_y + i);
+            }
+            else
+            {
+                float tx[4] = { 0 }, ty[4] = { 0 };
+                for (int k = 0; k < rem; ++k) { tx[k] = base_x[i + k]; ty[k] = base_y[i + k]; }
+                x = _mm_loadu_ps(tx);
+                y = _mm_loadu_ps(ty);
+            }
+            for (int step = 0; step < 4; ++step)
+            {
+                __m128 vx0, vy0, vx1, vy1;
+                RhidenCurlVel4Sse2(x, y, vk1, vk2, vg0, vp1, vp2, vx0, vy0);
+                RhidenCurlVel4Sse2(_mm_add_ps(x, _mm_mul_ps(vh2, vx0)), _mm_add_ps(y, _mm_mul_ps(vh2, vy0)), vk1, vk2, vg0, vp1, vp2, vx1, vy1);
+                x = _mm_add_ps(x, _mm_mul_ps(vh, vx1));
+                y = _mm_add_ps(y, _mm_mul_ps(vh, vy1));
+            }
+            x = _mm_min_ps(_mm_max_ps(x, vlo), vhi);
+            y = _mm_min_ps(_mm_max_ps(y, vlo), vhi);
+            if (rem >= 4)
+            {
+                _mm_storeu_ps(&out_pos[i + 0].x, _mm_unpacklo_ps(x, y));
+                _mm_storeu_ps(&out_pos[i + 2].x, _mm_unpackhi_ps(x, y));
+            }
+            else
+            {
+                float rx[4], ry[4];
+                _mm_storeu_ps(rx, x);
+                _mm_storeu_ps(ry, y);
+                for (int k = 0; k < rem; ++k)
+                    out_pos[i + k] = ImVec2(rx[k], ry[k]);
+            }
+        }
+    }
+
+    // 8-wide AVX2+FMA 2-D Gaussian softmax for single-UV RhidenMeshEvalUV (zero copy loops, direct Q4 FMA, ends with vzeroupper)
+    IMGUI_RHIDEN_AVX2_FN static void RhidenMeshSoftmaxAvx2(const ImGuiRhidenMeshRequest& req, int n, float x, float y, float out_q2d[4])
+    {
+        const __m256 vx        = _mm256_set1_ps(x);
+        const __m256 vy        = _mm256_set1_ps(y);
+        const __m256 v_min_sig = _mm256_set1_ps(1e-4f);
+        const __m256 v_nhalf   = _mm256_set1_ps(-0.5f);
+        const __m256 vcut      = _mm256_set1_ps(-24.0f);
+        const __m256i idx01    = _mm256_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1);
+        const __m256i idx23    = _mm256_setr_epi32(2, 2, 2, 2, 3, 3, 3, 3);
+        const __m256i idx45    = _mm256_setr_epi32(4, 4, 4, 4, 5, 5, 5, 5);
+        const __m256i idx67    = _mm256_setr_epi32(6, 6, 6, 6, 7, 7, 7, 7);
+
+        if (n == 8)
+        {
+            const __m256 p03 = _mm256_loadu_ps(&req.Pos[0].x);
+            const __m256 p47 = _mm256_loadu_ps(&req.Pos[4].x);
+            const __m256 px  = _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(_mm256_shuffle_ps(p03, p47, _MM_SHUFFLE(2, 0, 2, 0))), 0xD8));
+            const __m256 py  = _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(_mm256_shuffle_ps(p03, p47, _MM_SHUFFLE(3, 1, 3, 1))), 0xD8));
+            const __m256 dx  = _mm256_sub_ps(vx, px);
+            const __m256 dy  = _mm256_sub_ps(vy, py);
+            const __m256 sig = _mm256_max_ps(_mm256_loadu_ps(req.Sigma), v_min_sig);
+            const __m256 d2  = _mm256_fmadd_ps(dy, dy, _mm256_mul_ps(dx, dx));
+            const __m256 l   = _mm256_add_ps(_mm256_div_ps(_mm256_mul_ps(v_nhalf, d2), _mm256_mul_ps(sig, sig)), _mm256_loadu_ps(req.Eta));
+            __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(l), _mm256_extractf128_ps(l, 1));
+            m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+            m4 = _mm_max_ss(m4, _mm_shuffle_ps(m4, m4, 1));
+            const __m256 dl = _mm256_sub_ps(l, _mm256_set1_ps(_mm_cvtss_f32(m4)));
+            const __m256 uw = _mm256_and_ps(_mm256_cmp_ps(dl, vcut, _CMP_GT_OQ), RhidenExpPsAvx2(dl));
+            __m256 vq_pair = _mm256_mul_ps(_mm256_permutevar8x32_ps(uw, idx01), _mm256_loadu_ps(&req.Q4[0].x));
+            vq_pair = _mm256_fmadd_ps(_mm256_permutevar8x32_ps(uw, idx23), _mm256_loadu_ps(&req.Q4[2].x), vq_pair);
+            vq_pair = _mm256_fmadd_ps(_mm256_permutevar8x32_ps(uw, idx45), _mm256_loadu_ps(&req.Q4[4].x), vq_pair);
+            vq_pair = _mm256_fmadd_ps(_mm256_permutevar8x32_ps(uw, idx67), _mm256_loadu_ps(&req.Q4[6].x), vq_pair);
+            __m128 s4 = _mm_add_ps(_mm256_castps256_ps128(uw), _mm256_extractf128_ps(uw, 1));
+            s4 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+            s4 = _mm_add_ss(s4, _mm_shuffle_ps(s4, s4, 1));
+            const float sum_u = _mm_cvtss_f32(s4);
+            const float inv_u = 1.0f / ((sum_u > 1e-18f) ? sum_u : 1.0f);
+            const __m128 vq = _mm_add_ps(_mm256_castps256_ps128(vq_pair), _mm256_extractf128_ps(vq_pair, 1));
+            _mm_storeu_ps(out_q2d, _mm_mul_ps(vq, _mm_set1_ps(inv_u)));
+            _mm256_zeroupper();
+            return;
+        }
+
+        alignas(32) float logits[IM_RHIDEN_MESH_MAX_POINTS + 8];
+        __m256 vmax = _mm256_set1_ps(-1e30f);
+        for (int i = 0; i < n; i += 8)
+        {
+            const int rem = n - i;
+            __m256 px, py, sig, eta;
+            if (rem >= 8)
+            {
+                const __m256 p03 = _mm256_loadu_ps(&req.Pos[i + 0].x);
+                const __m256 p47 = _mm256_loadu_ps(&req.Pos[i + 4].x);
+                px  = _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(_mm256_shuffle_ps(p03, p47, _MM_SHUFFLE(2, 0, 2, 0))), 0xD8));
+                py  = _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(_mm256_shuffle_ps(p03, p47, _MM_SHUFFLE(3, 1, 3, 1))), 0xD8));
+                sig = _mm256_max_ps(_mm256_loadu_ps(req.Sigma + i), v_min_sig);
+                eta = _mm256_loadu_ps(req.Eta + i);
+            }
+            else
+            {
+                alignas(32) float pxa[8], pya[8], sga[8], eta_a[8];
+                for (int k = 0; k < rem; ++k)
+                {
+                    pxa[k] = req.Pos[i + k].x;
+                    pya[k] = req.Pos[i + k].y;
+                    sga[k] = req.Sigma[i + k];
+                    eta_a[k] = req.Eta[i + k];
+                }
+                for (int k = rem; k < 8; ++k)
+                {
+                    pxa[k] = x; pya[k] = y; sga[k] = 1.0f; eta_a[k] = -1e30f;
+                }
+                px  = _mm256_load_ps(pxa);
+                py  = _mm256_load_ps(pya);
+                sig = _mm256_max_ps(_mm256_load_ps(sga), v_min_sig);
+                eta = _mm256_load_ps(eta_a);
+            }
+            const __m256 dx = _mm256_sub_ps(vx, px);
+            const __m256 dy = _mm256_sub_ps(vy, py);
+            const __m256 d2 = _mm256_fmadd_ps(dy, dy, _mm256_mul_ps(dx, dx));
+            const __m256 l  = _mm256_add_ps(_mm256_div_ps(_mm256_mul_ps(v_nhalf, d2), _mm256_mul_ps(sig, sig)), eta);
+            _mm256_store_ps(logits + i, l);
+            vmax = _mm256_max_ps(vmax, l);
+        }
+        __m128 m4 = _mm_max_ps(_mm256_castps256_ps128(vmax), _mm256_extractf128_ps(vmax, 1));
+        m4 = _mm_max_ps(m4, _mm_movehl_ps(m4, m4));
+        m4 = _mm_max_ss(m4, _mm_shuffle_ps(m4, m4, 1));
+        const __m256 vlmax = _mm256_set1_ps(_mm_cvtss_f32(m4));
+
+        __m256 vsum    = _mm256_setzero_ps();
+        __m256 vq_pair = _mm256_setzero_ps();
+        __m128 vq_tail = _mm_setzero_ps();
+        for (int i = 0; i < n; i += 8)
+        {
+            const __m256 dl = _mm256_sub_ps(_mm256_load_ps(logits + i), vlmax);
+            const __m256 alive = _mm256_cmp_ps(dl, vcut, _CMP_GT_OQ);
+            if (_mm256_movemask_ps(alive) == 0)
+                continue;
+            const __m256 uw = _mm256_and_ps(alive, RhidenExpPsAvx2(dl));
+            vsum = _mm256_add_ps(vsum, uw);
+            const int rem = n - i;
+            if (rem >= 8)
+            {
+                vq_pair = _mm256_fmadd_ps(_mm256_permutevar8x32_ps(uw, idx01), _mm256_loadu_ps(&req.Q4[i + 0].x), vq_pair);
+                vq_pair = _mm256_fmadd_ps(_mm256_permutevar8x32_ps(uw, idx23), _mm256_loadu_ps(&req.Q4[i + 2].x), vq_pair);
+                vq_pair = _mm256_fmadd_ps(_mm256_permutevar8x32_ps(uw, idx45), _mm256_loadu_ps(&req.Q4[i + 4].x), vq_pair);
+                vq_pair = _mm256_fmadd_ps(_mm256_permutevar8x32_ps(uw, idx67), _mm256_loadu_ps(&req.Q4[i + 6].x), vq_pair);
+            }
+            else
+            {
+                alignas(32) float uwa[8];
+                _mm256_store_ps(uwa, uw);
+                for (int k = 0; k < rem; ++k)
+                    vq_tail = _mm_add_ps(vq_tail, _mm_mul_ps(_mm_set1_ps(uwa[k]), _mm_loadu_ps(&req.Q4[i + k].x)));
+            }
+        }
+        __m128 s4 = _mm_add_ps(_mm256_castps256_ps128(vsum), _mm256_extractf128_ps(vsum, 1));
+        s4 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+        s4 = _mm_add_ss(s4, _mm_shuffle_ps(s4, s4, 1));
+        const float sum_u = _mm_cvtss_f32(s4);
+        const float inv_u = 1.0f / ((sum_u > 1e-18f) ? sum_u : 1.0f);
+        const __m128 vq = _mm_add_ps(_mm_add_ps(_mm256_castps256_ps128(vq_pair), _mm256_extractf128_ps(vq_pair, 1)), vq_tail);
+        _mm_storeu_ps(out_q2d, _mm_mul_ps(vq, _mm_set1_ps(inv_u)));
+        _mm256_zeroupper();
+    }
+
+    // Pure SSE2 4-wide 2-D Gaussian softmax for single-UV RhidenMeshEvalUV (zero copy loops, direct Q4 accum)
+    static void RhidenMeshSoftmaxSse2(const ImGuiRhidenMeshRequest& req, int n, float x, float y, float out_q2d[4])
+    {
+        const __m128 vx        = _mm_set1_ps(x);
+        const __m128 vy        = _mm_set1_ps(y);
+        const __m128 v_min_sig = _mm_set1_ps(1e-4f);
+        const __m128 v_nhalf   = _mm_set1_ps(-0.5f);
+        const __m128 vcut      = _mm_set1_ps(-24.0f);
+
+        float logits[IM_RHIDEN_MESH_MAX_POINTS + 4];
+        __m128 vmax = _mm_set1_ps(-1e30f);
+
+        for (int i = 0; i < n; i += 4)
+        {
+            const int rem = n - i;
+            __m128 px, py, sig, eta;
+            if (rem >= 4)
+            {
+                const __m128 p01 = _mm_loadu_ps(&req.Pos[i + 0].x);
+                const __m128 p23 = _mm_loadu_ps(&req.Pos[i + 2].x);
+                px  = _mm_shuffle_ps(p01, p23, _MM_SHUFFLE(2, 0, 2, 0));
+                py  = _mm_shuffle_ps(p01, p23, _MM_SHUFFLE(3, 1, 3, 1));
+                sig = _mm_max_ps(_mm_loadu_ps(req.Sigma + i), v_min_sig);
+                eta = _mm_loadu_ps(req.Eta + i);
+            }
+            else
+            {
+                float pxa[4], pya[4], sga[4], eta_a[4];
+                for (int k = 0; k < rem; ++k)
+                {
+                    pxa[k] = req.Pos[i + k].x;
+                    pya[k] = req.Pos[i + k].y;
+                    sga[k] = req.Sigma[i + k];
+                    eta_a[k] = req.Eta[i + k];
+                }
+                for (int k = rem; k < 4; ++k)
+                {
+                    pxa[k] = x; pya[k] = y; sga[k] = 1.0f; eta_a[k] = -1e30f;
+                }
+                px  = _mm_loadu_ps(pxa);
+                py  = _mm_loadu_ps(pya);
+                sig = _mm_max_ps(_mm_loadu_ps(sga), v_min_sig);
+                eta = _mm_loadu_ps(eta_a);
+            }
+            const __m128 dx = _mm_sub_ps(vx, px);
+            const __m128 dy = _mm_sub_ps(vy, py);
+            const __m128 d2 = _mm_add_ps(_mm_mul_ps(dx, dx), _mm_mul_ps(dy, dy));
+            const __m128 l  = _mm_add_ps(_mm_div_ps(_mm_mul_ps(v_nhalf, d2), _mm_mul_ps(sig, sig)), eta);
+            _mm_storeu_ps(logits + i, l);
+            vmax = _mm_max_ps(vmax, l);
+        }
+        __m128 m4 = _mm_max_ps(vmax, _mm_movehl_ps(vmax, vmax));
+        m4 = _mm_max_ss(m4, _mm_shuffle_ps(m4, m4, 1));
+        const __m128 vlmax = _mm_set1_ps(_mm_cvtss_f32(m4));
+
+        __m128 vsum = _mm_setzero_ps();
+        __m128 vq   = _mm_setzero_ps();
+        for (int i = 0; i < n; i += 4)
+        {
+            const __m128 dl = _mm_sub_ps(_mm_loadu_ps(logits + i), vlmax);
+            const __m128 alive = _mm_cmpgt_ps(dl, vcut);
+            if (_mm_movemask_ps(alive) == 0)
+                continue;
+            const __m128 uw = _mm_and_ps(alive, RhidenExpPsSse2(dl));
+            vsum = _mm_add_ps(vsum, uw);
+            const int rem = n - i;
+            if (rem >= 4)
+            {
+                vq = _mm_add_ps(vq, _mm_mul_ps(_mm_shuffle_ps(uw, uw, _MM_SHUFFLE(0, 0, 0, 0)), _mm_loadu_ps(&req.Q4[i + 0].x)));
+                vq = _mm_add_ps(vq, _mm_mul_ps(_mm_shuffle_ps(uw, uw, _MM_SHUFFLE(1, 1, 1, 1)), _mm_loadu_ps(&req.Q4[i + 1].x)));
+                vq = _mm_add_ps(vq, _mm_mul_ps(_mm_shuffle_ps(uw, uw, _MM_SHUFFLE(2, 2, 2, 2)), _mm_loadu_ps(&req.Q4[i + 2].x)));
+                vq = _mm_add_ps(vq, _mm_mul_ps(_mm_shuffle_ps(uw, uw, _MM_SHUFFLE(3, 3, 3, 3)), _mm_loadu_ps(&req.Q4[i + 3].x)));
+            }
+            else
+            {
+                float uwa[4];
+                _mm_storeu_ps(uwa, uw);
+                for (int k = 0; k < rem; ++k)
+                    vq = _mm_add_ps(vq, _mm_mul_ps(_mm_set1_ps(uwa[k]), _mm_loadu_ps(&req.Q4[i + k].x)));
+            }
+        }
+        __m128 s4 = _mm_add_ps(vsum, _mm_movehl_ps(vsum, vsum));
+        s4 = _mm_add_ss(s4, _mm_shuffle_ps(s4, s4, 1));
+        const float sum_u = _mm_cvtss_f32(s4);
+        const float inv_u = 1.0f / ((sum_u > 1e-18f) ? sum_u : 1.0f);
+        _mm_storeu_ps(out_q2d, _mm_mul_ps(vq, _mm_set1_ps(inv_u)));
+    }
+
+    struct RhidenMeshBatchSoa
+    {
+        alignas(32) float px[IM_RHIDEN_MESH_MAX_POINTS];
+        alignas(32) float py[IM_RHIDEN_MESH_MAX_POINTS];
+        alignas(32) float neg_inv_2sig2[IM_RHIDEN_MESH_MAX_POINTS];
+        alignas(32) float eta[IM_RHIDEN_MESH_MAX_POINTS];
+        alignas(32) float q0[IM_RHIDEN_MESH_MAX_POINTS];
+        alignas(32) float q1[IM_RHIDEN_MESH_MAX_POINTS];
+        alignas(32) float q2[IM_RHIDEN_MESH_MAX_POINTS];
+        alignas(32) float q3[IM_RHIDEN_MESH_MAX_POINTS];
+    };
+
+    // 8-UV parallel AVX2+FMA 2-D mesh evaluator (warp + softmax + vitality + PQ_inv10 + l2s, exact FP64 OOG fallback)
+    IMGUI_RHIDEN_AVX2_FN static void RhidenMeshEvalUVBatch2DAvx2(
+        const RhidenMeshBatchSoa& soa, int n, bool do_warp,
+        float k1, float k2, float h, float g0, float p1, float p2,
+        float vitality, float alpha, const RhidenBoundaryAtlas& at,
+        const float* us, const float* vs, int count, ImVec4* out_srgb)
+    {
+        const __m256 vk1  = _mm256_set1_ps(k1);
+        const __m256 vk2  = _mm256_set1_ps(k2);
+        const __m256 vh   = _mm256_set1_ps(h);
+        const __m256 vh2  = _mm256_set1_ps(0.5f * h);
+        const __m256 vg0  = _mm256_set1_ps(g0);
+        const __m256 vp1  = _mm256_set1_ps(p1);
+        const __m256 vp2  = _mm256_set1_ps(p2);
+        const __m256 vvit = _mm256_set1_ps(vitality);
+        const __m256 veps2 = _mm256_set1_ps(324.0f);
+        const __m256 vcut  = _mm256_set1_ps(-24.0f);
+        const __m256 vzero = _mm256_setzero_ps();
+        const __m256 vone  = _mm256_set1_ps(1.0f);
+
+        const __m256 v_inv_k    = _mm256_set1_ps(static_cast<float>(1.0 / kRhidenKItp));
+        const __m256 v_shear    = _mm256_set1_ps(static_cast<float>(at.params.shear));
+        const __m256 v_inv_beta = _mm256_set1_ps(static_cast<float>(1.0 / at.params.beta));
+        const __m256 v_m01 = _mm256_set1_ps(static_cast<float>(kRhidenItpToLmsp[0][1]));
+        const __m256 v_m02 = _mm256_set1_ps(static_cast<float>(kRhidenItpToLmsp[0][2]));
+        const __m256 v_m11 = _mm256_set1_ps(static_cast<float>(kRhidenItpToLmsp[1][1]));
+        const __m256 v_m12 = _mm256_set1_ps(static_cast<float>(kRhidenItpToLmsp[1][2]));
+        const __m256 v_m21 = _mm256_set1_ps(static_cast<float>(kRhidenItpToLmsp[2][1]));
+        const __m256 v_m22 = _mm256_set1_ps(static_cast<float>(kRhidenItpToLmsp[2][2]));
+        const __m256 v_r0 = _mm256_set1_ps(static_cast<float>(kRhidenLms2100ToSrgb[0][0]));
+        const __m256 v_r1 = _mm256_set1_ps(static_cast<float>(kRhidenLms2100ToSrgb[0][1]));
+        const __m256 v_r2 = _mm256_set1_ps(static_cast<float>(kRhidenLms2100ToSrgb[0][2]));
+        const __m256 v_g0 = _mm256_set1_ps(static_cast<float>(kRhidenLms2100ToSrgb[1][0]));
+        const __m256 v_g1 = _mm256_set1_ps(static_cast<float>(kRhidenLms2100ToSrgb[1][1]));
+        const __m256 v_g2 = _mm256_set1_ps(static_cast<float>(kRhidenLms2100ToSrgb[1][2]));
+        const __m256 v_b0 = _mm256_set1_ps(static_cast<float>(kRhidenLms2100ToSrgb[2][0]));
+        const __m256 v_b1 = _mm256_set1_ps(static_cast<float>(kRhidenLms2100ToSrgb[2][1]));
+        const __m256 v_b2 = _mm256_set1_ps(static_cast<float>(kRhidenLms2100ToSrgb[2][2]));
+        const __m256 v_pq_max = _mm256_set1_ps(0.5827f);
+        const __m256 v_lo_tol = _mm256_set1_ps(-1e-5f);
+        const __m256 v_hi_tol = _mm256_set1_ps(1.00001f);
+
+        alignas(32) float logits[IM_RHIDEN_MESH_MAX_POINTS][8];
+
+        for (int b = 0; b < count; b += 8)
+        {
+            const int rem = count - b;
+            const int cnt = (rem < 8) ? rem : 8;
+            __m256 vx, vy;
+            if (cnt == 8)
+            {
+                vx = _mm256_loadu_ps(us + b);
+                vy = _mm256_loadu_ps(vs + b);
+            }
+            else
+            {
+                alignas(32) float tu[8], tv[8];
+                for (int k = 0; k < cnt; ++k) { tu[k] = us[b + k]; tv[k] = vs[b + k]; }
+                for (int k = cnt; k < 8; ++k) { tu[k] = us[b + cnt - 1]; tv[k] = vs[b + cnt - 1]; }
+                vx = _mm256_load_ps(tu);
+                vy = _mm256_load_ps(tv);
+            }
+
+            if (do_warp)
+            {
+                for (int step = 0; step < 3; ++step)
+                {
+                    __m256 vx0, vy0, vx1, vy1;
+                    RhidenCurlVel8Avx2(vx, vy, vk1, vk2, vg0, vp1, vp2, vx0, vy0);
+                    RhidenCurlVel8Avx2(_mm256_fmadd_ps(vh2, vx0, vx), _mm256_fmadd_ps(vh2, vy0, vy), vk1, vk2, vg0, vp1, vp2, vx1, vy1);
+                    vx = _mm256_fmadd_ps(vh, vx1, vx);
+                    vy = _mm256_fmadd_ps(vh, vy1, vy);
+                }
+            }
+
+            __m256 lmax = _mm256_set1_ps(-1e30f);
+            for (int i = 0; i < n; ++i)
+            {
+                const __m256 dx = _mm256_sub_ps(vx, _mm256_set1_ps(soa.px[i]));
+                const __m256 dy = _mm256_sub_ps(vy, _mm256_set1_ps(soa.py[i]));
+                const __m256 d2 = _mm256_fmadd_ps(dy, dy, _mm256_mul_ps(dx, dx));
+                const __m256 l  = _mm256_fmadd_ps(d2, _mm256_set1_ps(soa.neg_inv_2sig2[i]), _mm256_set1_ps(soa.eta[i]));
+                _mm256_store_ps(logits[i], l);
+                lmax = _mm256_max_ps(lmax, l);
+            }
+
+            __m256 sum_u = vzero, aq0 = vzero, aq1 = vzero, aq2 = vzero, aq3 = vzero;
+            for (int i = 0; i < n; ++i)
+            {
+                const __m256 dl = _mm256_sub_ps(_mm256_load_ps(logits[i]), lmax);
+                const __m256 alive = _mm256_cmp_ps(dl, vcut, _CMP_GT_OQ);
+                if (_mm256_movemask_ps(alive) == 0)
+                    continue;
+                const __m256 uw = _mm256_and_ps(alive, RhidenExpPsAvx2(dl));
+                sum_u = _mm256_add_ps(sum_u, uw);
+                aq0 = _mm256_fmadd_ps(uw, _mm256_set1_ps(soa.q0[i]), aq0);
+                aq1 = _mm256_fmadd_ps(uw, _mm256_set1_ps(soa.q1[i]), aq1);
+                aq2 = _mm256_fmadd_ps(uw, _mm256_set1_ps(soa.q2[i]), aq2);
+                aq3 = _mm256_fmadd_ps(uw, _mm256_set1_ps(soa.q3[i]), aq3);
+            }
+            const __m256 inv_u = _mm256_div_ps(vone, _mm256_max_ps(sum_u, _mm256_set1_ps(1e-18f)));
+            const __m256 q0 = _mm256_mul_ps(aq0, inv_u);
+            __m256 tp = _mm256_mul_ps(aq1, inv_u);
+            __m256 pp = _mm256_mul_ps(aq2, inv_u);
+            if (vitality > 0.0f)
+            {
+                const __m256 q3 = _mm256_mul_ps(aq3, inv_u);
+                const __m256 s2 = _mm256_fmadd_ps(pp, pp, _mm256_mul_ps(tp, tp));
+                const __m256 e2 = _mm256_max_ps(q3, s2);
+                const __m256 den = _mm256_add_ps(s2, veps2);
+                const __m256 phi = _mm256_div_ps(s2, den);
+                const __m256 ratio = _mm256_sub_ps(_mm256_div_ps(_mm256_sqrt_ps(_mm256_add_ps(e2, veps2)), _mm256_sqrt_ps(den)), vone);
+                const __m256 gain = _mm256_fmadd_ps(_mm256_mul_ps(vvit, phi), ratio, vone);
+                tp = _mm256_mul_ps(tp, gain);
+                pp = _mm256_mul_ps(pp, gain);
+            }
+
+            const __m256 I  = _mm256_min_ps(_mm256_max_ps(q0, vzero), vone);
+            const __m256 ps = _mm256_mul_ps(pp, v_inv_k);
+            const __m256 ts = _mm256_mul_ps(_mm256_fnmadd_ps(v_shear, ps, _mm256_mul_ps(tp, v_inv_k)), v_inv_beta);
+            const __m256 lp = _mm256_fmadd_ps(v_m02, ps, _mm256_fmadd_ps(v_m01, ts, I));
+            const __m256 mp = _mm256_fmadd_ps(v_m12, ps, _mm256_fmadd_ps(v_m11, ts, I));
+            const __m256 sp = _mm256_fmadd_ps(v_m22, ps, _mm256_fmadd_ps(v_m21, ts, I));
+
+            const __m256 mn_l = _mm256_min_ps(lp, _mm256_min_ps(mp, sp));
+            const __m256 mx_l = _mm256_max_ps(lp, _mm256_max_ps(mp, sp));
+            const __m256 lmsp_ok = _mm256_and_ps(_mm256_cmp_ps(mn_l, vzero, _CMP_GE_OQ), _mm256_cmp_ps(mx_l, v_pq_max, _CMP_LE_OQ));
+
+            const __m256 ql = RhidenPqInv10SdrPsAvx2(_mm256_min_ps(_mm256_max_ps(lp, vzero), v_pq_max));
+            const __m256 qm = RhidenPqInv10SdrPsAvx2(_mm256_min_ps(_mm256_max_ps(mp, vzero), v_pq_max));
+            const __m256 qs = RhidenPqInv10SdrPsAvx2(_mm256_min_ps(_mm256_max_ps(sp, vzero), v_pq_max));
+
+            const __m256 lr = _mm256_fmadd_ps(v_r2, qs, _mm256_fmadd_ps(v_r1, qm, _mm256_mul_ps(v_r0, ql)));
+            const __m256 lg = _mm256_fmadd_ps(v_g2, qs, _mm256_fmadd_ps(v_g1, qm, _mm256_mul_ps(v_g0, ql)));
+            const __m256 lb = _mm256_fmadd_ps(v_b2, qs, _mm256_fmadd_ps(v_b1, qm, _mm256_mul_ps(v_b0, ql)));
+
+            const __m256 mn_c = _mm256_min_ps(lr, _mm256_min_ps(lg, lb));
+            const __m256 mx_c = _mm256_max_ps(lr, _mm256_max_ps(lg, lb));
+            const __m256 rgb_ok = _mm256_and_ps(lmsp_ok, _mm256_and_ps(_mm256_cmp_ps(mn_c, v_lo_tol, _CMP_GE_OQ), _mm256_cmp_ps(mx_c, v_hi_tol, _CMP_LE_OQ)));
+            const int ok_mask = _mm256_movemask_ps(rgb_ok);
+
+            alignas(32) float sr[8], sg[8], sb[8];
+            _mm256_store_ps(sr, RhidenLinearToSrgbPsAvx2(lr));
+            _mm256_store_ps(sg, RhidenLinearToSrgbPsAvx2(lg));
+            _mm256_store_ps(sb, RhidenLinearToSrgbPsAvx2(lb));
+            for (int k = 0; k < cnt; ++k)
+                out_srgb[b + k] = ImVec4(sr[k], sg[k], sb[k], alpha);
+
+            const int valid_mask = (1 << cnt) - 1;
+            if ((ok_mask & valid_mask) != valid_mask)
+            {
+                alignas(32) float ia[8], tpa[8], ppa[8];
+                _mm256_store_ps(ia, q0);
+                _mm256_store_ps(tpa, tp);
+                _mm256_store_ps(ppa, pp);
+                _mm256_zeroupper();
+                for (int k = 0; k < cnt; ++k)
+                {
+                    if (((ok_mask >> k) & 1) == 0)
+                    {
+                        double rn, gn, bn, r_s, g_s, b_s;
+                        RhidenContainGnomonicToLinearSrgbNits(static_cast<double>(ia[k]), static_cast<double>(tpa[k]), static_cast<double>(ppa[k]), at, rn, gn, bn);
+                        RhidenLinNits3ToSrgbD(rn, gn, bn, 1.0 / kRhidenYPeak, r_s, g_s, b_s);
+                        out_srgb[b + k] = ImVec4(static_cast<float>(r_s), static_cast<float>(g_s), static_cast<float>(b_s), alpha);
+                    }
+                }
+            }
+        }
+        _mm256_zeroupper();
+    }
+
+    // Pure SSE2 4-UV parallel 2-D mesh evaluator (warp + softmax + vitality + PQ_inv10 + l2s, exact FP64 OOG fallback)
+    static void RhidenMeshEvalUVBatch2DSse2(
+        const RhidenMeshBatchSoa& soa, int n, bool do_warp,
+        float k1, float k2, float h, float g0, float p1, float p2,
+        float vitality, float alpha, const RhidenBoundaryAtlas& at,
+        const float* us, const float* vs, int count, ImVec4* out_srgb)
+    {
+        const __m128 vk1  = _mm_set1_ps(k1);
+        const __m128 vk2  = _mm_set1_ps(k2);
+        const __m128 vh   = _mm_set1_ps(h);
+        const __m128 vh2  = _mm_set1_ps(0.5f * h);
+        const __m128 vg0  = _mm_set1_ps(g0);
+        const __m128 vp1  = _mm_set1_ps(p1);
+        const __m128 vp2  = _mm_set1_ps(p2);
+        const __m128 vvit = _mm_set1_ps(vitality);
+        const __m128 veps2 = _mm_set1_ps(324.0f);
+        const __m128 vcut  = _mm_set1_ps(-24.0f);
+        const __m128 vzero = _mm_setzero_ps();
+        const __m128 vone  = _mm_set1_ps(1.0f);
+
+        const __m128 v_inv_k    = _mm_set1_ps(static_cast<float>(1.0 / kRhidenKItp));
+        const __m128 v_shear    = _mm_set1_ps(static_cast<float>(at.params.shear));
+        const __m128 v_inv_beta = _mm_set1_ps(static_cast<float>(1.0 / at.params.beta));
+        const __m128 v_m01 = _mm_set1_ps(static_cast<float>(kRhidenItpToLmsp[0][1]));
+        const __m128 v_m02 = _mm_set1_ps(static_cast<float>(kRhidenItpToLmsp[0][2]));
+        const __m128 v_m11 = _mm_set1_ps(static_cast<float>(kRhidenItpToLmsp[1][1]));
+        const __m128 v_m12 = _mm_set1_ps(static_cast<float>(kRhidenItpToLmsp[1][2]));
+        const __m128 v_m21 = _mm_set1_ps(static_cast<float>(kRhidenItpToLmsp[2][1]));
+        const __m128 v_m22 = _mm_set1_ps(static_cast<float>(kRhidenItpToLmsp[2][2]));
+        const __m128 v_r0 = _mm_set1_ps(static_cast<float>(kRhidenLms2100ToSrgb[0][0]));
+        const __m128 v_r1 = _mm_set1_ps(static_cast<float>(kRhidenLms2100ToSrgb[0][1]));
+        const __m128 v_r2 = _mm_set1_ps(static_cast<float>(kRhidenLms2100ToSrgb[0][2]));
+        const __m128 v_g0 = _mm_set1_ps(static_cast<float>(kRhidenLms2100ToSrgb[1][0]));
+        const __m128 v_g1 = _mm_set1_ps(static_cast<float>(kRhidenLms2100ToSrgb[1][1]));
+        const __m128 v_g2 = _mm_set1_ps(static_cast<float>(kRhidenLms2100ToSrgb[1][2]));
+        const __m128 v_b0 = _mm_set1_ps(static_cast<float>(kRhidenLms2100ToSrgb[2][0]));
+        const __m128 v_b1 = _mm_set1_ps(static_cast<float>(kRhidenLms2100ToSrgb[2][1]));
+        const __m128 v_b2 = _mm_set1_ps(static_cast<float>(kRhidenLms2100ToSrgb[2][2]));
+        const __m128 v_pq_max = _mm_set1_ps(0.5827f);
+        const __m128 v_lo_tol = _mm_set1_ps(-1e-5f);
+        const __m128 v_hi_tol = _mm_set1_ps(1.00001f);
+
+        float logits[IM_RHIDEN_MESH_MAX_POINTS][4];
+
+        for (int b = 0; b < count; b += 4)
+        {
+            const int rem = count - b;
+            const int cnt = (rem < 4) ? rem : 4;
+            __m128 vx, vy;
+            if (cnt == 4)
+            {
+                vx = _mm_loadu_ps(us + b);
+                vy = _mm_loadu_ps(vs + b);
+            }
+            else
+            {
+                float tu[4], tv[4];
+                for (int k = 0; k < cnt; ++k) { tu[k] = us[b + k]; tv[k] = vs[b + k]; }
+                for (int k = cnt; k < 4; ++k) { tu[k] = us[b + cnt - 1]; tv[k] = vs[b + cnt - 1]; }
+                vx = _mm_loadu_ps(tu);
+                vy = _mm_loadu_ps(tv);
+            }
+
+            if (do_warp)
+            {
+                for (int step = 0; step < 3; ++step)
+                {
+                    __m128 vx0, vy0, vx1, vy1;
+                    RhidenCurlVel4Sse2(vx, vy, vk1, vk2, vg0, vp1, vp2, vx0, vy0);
+                    RhidenCurlVel4Sse2(_mm_add_ps(vx, _mm_mul_ps(vh2, vx0)), _mm_add_ps(vy, _mm_mul_ps(vh2, vy0)), vk1, vk2, vg0, vp1, vp2, vx1, vy1);
+                    vx = _mm_add_ps(vx, _mm_mul_ps(vh, vx1));
+                    vy = _mm_add_ps(vy, _mm_mul_ps(vh, vy1));
+                }
+            }
+
+            __m128 lmax = _mm_set1_ps(-1e30f);
+            for (int i = 0; i < n; ++i)
+            {
+                const __m128 dx = _mm_sub_ps(vx, _mm_set1_ps(soa.px[i]));
+                const __m128 dy = _mm_sub_ps(vy, _mm_set1_ps(soa.py[i]));
+                const __m128 d2 = _mm_add_ps(_mm_mul_ps(dx, dx), _mm_mul_ps(dy, dy));
+                const __m128 l  = _mm_add_ps(_mm_mul_ps(d2, _mm_set1_ps(soa.neg_inv_2sig2[i])), _mm_set1_ps(soa.eta[i]));
+                _mm_storeu_ps(logits[i], l);
+                lmax = _mm_max_ps(lmax, l);
+            }
+
+            __m128 sum_u = vzero, aq0 = vzero, aq1 = vzero, aq2 = vzero, aq3 = vzero;
+            for (int i = 0; i < n; ++i)
+            {
+                const __m128 dl = _mm_sub_ps(_mm_loadu_ps(logits[i]), lmax);
+                const __m128 alive = _mm_cmpgt_ps(dl, vcut);
+                if (_mm_movemask_ps(alive) == 0)
+                    continue;
+                const __m128 uw = _mm_and_ps(alive, RhidenExpPsSse2(dl));
+                sum_u = _mm_add_ps(sum_u, uw);
+                aq0 = _mm_add_ps(aq0, _mm_mul_ps(uw, _mm_set1_ps(soa.q0[i])));
+                aq1 = _mm_add_ps(aq1, _mm_mul_ps(uw, _mm_set1_ps(soa.q1[i])));
+                aq2 = _mm_add_ps(aq2, _mm_mul_ps(uw, _mm_set1_ps(soa.q2[i])));
+                aq3 = _mm_add_ps(aq3, _mm_mul_ps(uw, _mm_set1_ps(soa.q3[i])));
+            }
+            const __m128 inv_u = _mm_div_ps(vone, _mm_max_ps(sum_u, _mm_set1_ps(1e-18f)));
+            const __m128 q0 = _mm_mul_ps(aq0, inv_u);
+            __m128 tp = _mm_mul_ps(aq1, inv_u);
+            __m128 pp = _mm_mul_ps(aq2, inv_u);
+            if (vitality > 0.0f)
+            {
+                const __m128 q3 = _mm_mul_ps(aq3, inv_u);
+                const __m128 s2 = _mm_add_ps(_mm_mul_ps(tp, tp), _mm_mul_ps(pp, pp));
+                const __m128 e2 = _mm_max_ps(q3, s2);
+                const __m128 den = _mm_add_ps(s2, veps2);
+                const __m128 phi = _mm_div_ps(s2, den);
+                const __m128 ratio = _mm_sub_ps(_mm_div_ps(_mm_sqrt_ps(_mm_add_ps(e2, veps2)), _mm_sqrt_ps(den)), vone);
+                const __m128 gain = _mm_add_ps(vone, _mm_mul_ps(_mm_mul_ps(vvit, phi), ratio));
+                tp = _mm_mul_ps(tp, gain);
+                pp = _mm_mul_ps(pp, gain);
+            }
+
+            const __m128 I  = _mm_min_ps(_mm_max_ps(q0, vzero), vone);
+            const __m128 ps = _mm_mul_ps(pp, v_inv_k);
+            const __m128 ts = _mm_mul_ps(_mm_sub_ps(_mm_mul_ps(tp, v_inv_k), _mm_mul_ps(v_shear, ps)), v_inv_beta);
+            const __m128 lp = _mm_add_ps(I, _mm_add_ps(_mm_mul_ps(v_m01, ts), _mm_mul_ps(v_m02, ps)));
+            const __m128 mp = _mm_add_ps(I, _mm_add_ps(_mm_mul_ps(v_m11, ts), _mm_mul_ps(v_m12, ps)));
+            const __m128 sp = _mm_add_ps(I, _mm_add_ps(_mm_mul_ps(v_m21, ts), _mm_mul_ps(v_m22, ps)));
+
+            const __m128 mn_l = _mm_min_ps(lp, _mm_min_ps(mp, sp));
+            const __m128 mx_l = _mm_max_ps(lp, _mm_max_ps(mp, sp));
+            const __m128 lmsp_ok = _mm_and_ps(_mm_cmpge_ps(mn_l, vzero), _mm_cmple_ps(mx_l, v_pq_max));
+
+            const __m128 ql = RhidenPqInv10SdrPsSse2(_mm_min_ps(_mm_max_ps(lp, vzero), v_pq_max));
+            const __m128 qm = RhidenPqInv10SdrPsSse2(_mm_min_ps(_mm_max_ps(mp, vzero), v_pq_max));
+            const __m128 qs = RhidenPqInv10SdrPsSse2(_mm_min_ps(_mm_max_ps(sp, vzero), v_pq_max));
+
+            const __m128 lr = _mm_add_ps(_mm_mul_ps(v_r0, ql), _mm_add_ps(_mm_mul_ps(v_r1, qm), _mm_mul_ps(v_r2, qs)));
+            const __m128 lg = _mm_add_ps(_mm_mul_ps(v_g0, ql), _mm_add_ps(_mm_mul_ps(v_g1, qm), _mm_mul_ps(v_g2, qs)));
+            const __m128 lb = _mm_add_ps(_mm_mul_ps(v_b0, ql), _mm_add_ps(_mm_mul_ps(v_b1, qm), _mm_mul_ps(v_b2, qs)));
+
+            const __m128 mn_c = _mm_min_ps(lr, _mm_min_ps(lg, lb));
+            const __m128 mx_c = _mm_max_ps(lr, _mm_max_ps(lg, lb));
+            const __m128 rgb_ok = _mm_and_ps(lmsp_ok, _mm_and_ps(_mm_cmpge_ps(mn_c, v_lo_tol), _mm_cmple_ps(mx_c, v_hi_tol)));
+            const int ok_mask = _mm_movemask_ps(rgb_ok);
+
+            float sr[4], sg[4], sb[4];
+            _mm_storeu_ps(sr, RhidenLinearToSrgbPsSse2(lr));
+            _mm_storeu_ps(sg, RhidenLinearToSrgbPsSse2(lg));
+            _mm_storeu_ps(sb, RhidenLinearToSrgbPsSse2(lb));
+            for (int k = 0; k < cnt; ++k)
+                out_srgb[b + k] = ImVec4(sr[k], sg[k], sb[k], alpha);
+
+            const int valid_mask = (1 << cnt) - 1;
+            if ((ok_mask & valid_mask) != valid_mask)
+            {
+                float ia[4], tpa[4], ppa[4];
+                _mm_storeu_ps(ia, q0);
+                _mm_storeu_ps(tpa, tp);
+                _mm_storeu_ps(ppa, pp);
+                for (int k = 0; k < cnt; ++k)
+                {
+                    if (((ok_mask >> k) & 1) == 0)
+                    {
+                        double rn, gn, bn, r_s, g_s, b_s;
+                        RhidenContainGnomonicToLinearSrgbNits(static_cast<double>(ia[k]), static_cast<double>(tpa[k]), static_cast<double>(ppa[k]), at, rn, gn, bn);
+                        RhidenLinNits3ToSrgbD(rn, gn, bn, 1.0 / kRhidenYPeak, r_s, g_s, b_s);
+                        out_srgb[b + k] = ImVec4(static_cast<float>(r_s), static_cast<float>(g_s), static_cast<float>(b_s), alpha);
+                    }
+                }
+            }
+        }
+    }
+#endif
+
+    // Plain .bss POD cache for time-invariant RhidenMeshSolve stages (canonical sort, ITP Q4, k-NN Sigma, PCA, ProjU).
+    // Bit-exact IEEE-754 output; animated meshes where only Time/Flow changes skip all O(N^2) + pow() static setup.
+    constexpr int kRhidenMeshStaticSlots = 4;
+    struct RhidenMeshStaticSlot
+    {
+        ImU64  hash;
+        ImU32  lru_tick;
+        int    count;
+        float  sr_eff;
+        float  softness;
+        float  lin_lo;
+        float  lin_hi;
+        bool   valid;
+        float  raw_pts[IM_RHIDEN_MESH_MAX_POINTS * 8];
+        float  base_pos[IM_RHIDEN_MESH_MAX_POINTS][2];
+        float  base_x[IM_RHIDEN_MESH_MAX_POINTS];
+        float  base_y[IM_RHIDEN_MESH_MAX_POINTS];
+        float  Q4[IM_RHIDEN_MESH_MAX_POINTS][4];
+        float  Sigma[IM_RHIDEN_MESH_MAX_POINTS];
+        float  Eta[IM_RHIDEN_MESH_MAX_POINTS];
+        float  ProjU[IM_RHIDEN_MESH_MAX_POINTS];
+        float  Axis[2];
+        float  MeanPos[2];
+        double BetaD;
+        float  Beta;
+        float  Rho;
+    };
+
+    struct RhidenMeshStaticCachePod
+    {
+        RhidenMeshStaticSlot slots[kRhidenMeshStaticSlots];
+        ImU32 tick;
+        int   last_hit;
+    };
+
+    RhidenMeshStaticCachePod g_RhidenMeshStaticCache;
+
+    inline float RhidenCanonFloat(float v) { return (v == 0.0f) ? 0.0f : v; }
+
+    inline ImU64 RhidenHashF32(ImU64 h, float v)
+    {
+        ImU32 bits = 0;
+        memcpy(&bits, &v, sizeof(bits));
+        h ^= static_cast<ImU64>(bits);
+        return h * 1099511628211ULL;
     }
 }
 
@@ -5325,15 +9281,20 @@ void ImGui::RhidenMeshSolve(const ImGuiRhidenMeshPoint* points, int count, const
 {
     if (!out_req)
         return;
-    memset(out_req, 0, sizeof(ImGuiRhidenMeshRequest));
 
     const ImGuiRhidenMeshStyle def_st;
     const ImGuiRhidenMeshStyle& st = style ? *style : def_st;
     const float sr_eff = (sr < 0.0f) ? g_RhidenGlobalSr : ImClamp(sr, 0.0f, 1.0f);
     const int max_pts  = ImClamp(st.MaxPoints, 2, IM_RHIDEN_MESH_MAX_POINTS);
 
+    if (!points || count <= 0)
+        memset(out_req, 0, sizeof(ImGuiRhidenMeshRequest));
+
+    out_req->Min                      = ImVec2(0.0f, 0.0f);
+    out_req->Max                      = ImVec2(0.0f, 0.0f);
     out_req->Rounding                 = ImMax(0.0f, st.Rounding);
     out_req->Alpha                    = ImClamp(st.Alpha, 0.0f, 1.0f);
+    out_req->Count                    = 0;
     out_req->MaxInfluences            = (st.MaxInfluences > 0) ? st.MaxInfluences : 0;
     out_req->Softness                 = ImMax(st.Softness, 0.05f);
     out_req->Vitality                 = ImClamp(st.Vitality, 0.0f, 1.0f);
@@ -5346,6 +9307,7 @@ void ImGui::RhidenMeshSolve(const ImGuiRhidenMeshPoint* points, int count, const
     out_req->LinearCollapseToEndpoints = st.LinearCollapseToEndpoints ? 1 : 0;
     out_req->SurroundSr               = sr_eff;
     out_req->Behind                   = st.Behind ? 1 : 0;
+    out_req->UserContext              = NULL;
     out_req->Axis                     = ImVec2(1.0f, 0.0f);
     out_req->MeanPos                  = ImVec2(0.5f, 0.5f);
     out_req->UvMin                    = st.UvMin;
@@ -5357,224 +9319,423 @@ void ImGui::RhidenMeshSolve(const ImGuiRhidenMeshPoint* points, int count, const
         return;
 
     const int n = (count > max_pts) ? max_pts : count;
-    const RhidenParamsD params = RhidenParamsForSurround(static_cast<double>(sr_eff));
 
-    RhidenMeshWorkPt work[IM_RHIDEN_MESH_MAX_POINTS];
+    // Fast lookup of time-invariant geometry/Q4/k-NN/PCA solve (Steps 1-4 depend only on raw points, Softness, LinearityThresholds, sr_eff).
+    const float sr_can = RhidenCanonFloat(sr_eff);
+    const float soft_can = RhidenCanonFloat(out_req->Softness);
+    const float lin_lo_can = RhidenCanonFloat(out_req->LinearityThresholdLo);
+    const float lin_hi_can = RhidenCanonFloat(out_req->LinearityThresholdHi);
+    float raw_pts[IM_RHIDEN_MESH_MAX_POINTS * 8];
+    ImU64 key_h = 14695981039346656037ULL ^ static_cast<ImU64>(n);
+    key_h *= 1099511628211ULL;
+    key_h = RhidenHashF32(key_h, sr_can);
+    key_h = RhidenHashF32(key_h, soft_can);
+    key_h = RhidenHashF32(key_h, lin_lo_can);
+    key_h = RhidenHashF32(key_h, lin_hi_can);
+#if IMGUI_RHIDEN_X64_SIMD
+    const __m128 v_pzero = _mm_setzero_ps();
+#endif
     for (int i = 0; i < n; ++i)
     {
-        work[i].Pos    = points[i].Pos;
-        work[i].Color  = points[i].Color;
-        work[i].Radius = points[i].Radius;
-        work[i].Weight = (points[i].Weight > 0.0f) ? static_cast<double>(points[i].Weight) : 0.0;
-        work[i].Sigma  = 0.25;
-        work[i].ProjU  = 0.0;
-        work[i].PerpU  = 0.0;
-    }
-
-    // Canonical pre-sort guarantees strictly bit-identical IEEE-754 output under ANY input array permutation
-    for (int i = 1; i < n; ++i)
-    {
-        const RhidenMeshWorkPt key = work[i];
-        int j = i - 1;
-        while (j >= 0 && RhidenMeshCanonicalLess(key, work[j]))
+        float* d = raw_pts + i * 8;
+#if IMGUI_RHIDEN_X64_SIMD
+        const __m128 pcol = _mm_add_ps(_mm_loadu_ps(&points[i].Color.x), v_pzero);
+        const __m128 pgeo = _mm_add_ps(_mm_set_ps(points[i].Weight, points[i].Radius, points[i].Pos.y, points[i].Pos.x), v_pzero);
+        float geo4[4];
+        _mm_storeu_ps(geo4, pgeo);
+        d[0] = geo4[0];
+        d[1] = geo4[1];
+        _mm_storeu_ps(d + 2, pcol);
+        d[6] = geo4[2];
+        d[7] = geo4[3];
+#else
+        d[0] = RhidenCanonFloat(points[i].Pos.x);
+        d[1] = RhidenCanonFloat(points[i].Pos.y);
+        d[2] = RhidenCanonFloat(points[i].Color.x);
+        d[3] = RhidenCanonFloat(points[i].Color.y);
+        d[4] = RhidenCanonFloat(points[i].Color.z);
+        d[5] = RhidenCanonFloat(points[i].Color.w);
+        d[6] = RhidenCanonFloat(points[i].Radius);
+        d[7] = RhidenCanonFloat(points[i].Weight);
+#endif
+        for (int k = 0; k < 8; k += 2)
         {
-            work[j + 1] = work[j];
-            --j;
+            ImU64 pair_bits = 0;
+            memcpy(&pair_bits, d + k, sizeof(pair_bits));
+            key_h ^= pair_bits;
+            key_h *= 1099511628211ULL;
         }
-        work[j + 1] = key;
     }
 
-    double w_sum = 0.0;
-    for (int i = 0; i < n; ++i)
-        w_sum += work[i].Weight;
-    if (w_sum <= 1e-9)
+    const size_t raw_bytes = static_cast<size_t>(n) * 8u * sizeof(float);
+    RhidenMeshStaticSlot* static_slot = NULL;
+    for (int p = 0; p < kRhidenMeshStaticSlots; ++p)
     {
+        const int idx = (g_RhidenMeshStaticCache.last_hit + p) % kRhidenMeshStaticSlots;
+        RhidenMeshStaticSlot& s = g_RhidenMeshStaticCache.slots[idx];
+        if (s.valid && s.hash == key_h && s.count == n && s.sr_eff == sr_can && s.softness == soft_can &&
+            s.lin_lo == lin_lo_can && s.lin_hi == lin_hi_can && memcmp(s.raw_pts, raw_pts, raw_bytes) == 0)
+        {
+            static_slot = &s;
+            g_RhidenMeshStaticCache.last_hit = idx;
+            break;
+        }
+    }
+
+    if (!static_slot)
+    {
+        int evict = 0;
+        for (int i = 0; i < kRhidenMeshStaticSlots; ++i)
+        {
+            if (!g_RhidenMeshStaticCache.slots[i].valid)
+            {
+                evict = i;
+                break;
+            }
+            if (g_RhidenMeshStaticCache.slots[i].lru_tick < g_RhidenMeshStaticCache.slots[evict].lru_tick)
+                evict = i;
+        }
+        static_slot = &g_RhidenMeshStaticCache.slots[evict];
+        g_RhidenMeshStaticCache.last_hit = evict;
+
+        const RhidenParamsD params = RhidenParamsForSurround(static_cast<double>(sr_eff));
+
+        RhidenMeshWorkPt work[IM_RHIDEN_MESH_MAX_POINTS];
         for (int i = 0; i < n; ++i)
-            work[i].Weight = 1.0;
-        w_sum = static_cast<double>(n);
-    }
+        {
+            work[i].Pos    = points[i].Pos;
+            work[i].Color  = points[i].Color;
+            work[i].Radius = points[i].Radius;
+            work[i].Weight = (points[i].Weight > 0.0f) ? static_cast<double>(points[i].Weight) : 0.0;
+            work[i].Sigma  = 0.25;
+            work[i].ProjU  = 0.0;
+            work[i].PerpU  = 0.0;
+        }
 
-    // 1. Convert each control point once per frame to Rhiden Gnomonic Q4 = (I, T', P', s^2)
-    for (int i = 0; i < n; ++i)
-    {
-        const double rn = RhidenSrgbToLinear(static_cast<double>(work[i].Color.x)) * kRhidenYPeak;
-        const double gn = RhidenSrgbToLinear(static_cast<double>(work[i].Color.y)) * kRhidenYPeak;
-        const double bn = RhidenSrgbToLinear(static_cast<double>(work[i].Color.z)) * kRhidenYPeak;
-        double u[3];
-        RhidenLinearSrgbNitsToItpUnit(rn, gn, bn, u);
-        const double I_i  = RhidenClamp(u[0], 0.0, 1.0);
-        const double tp_i = kRhidenKItp * (params.beta * u[1] + params.shear * u[2]);
-        const double pp_i = kRhidenKItp * u[2];
-        work[i].Q4[0] = I_i;
-        work[i].Q4[1] = tp_i;
-        work[i].Q4[2] = pp_i;
-        work[i].Q4[3] = tp_i * tp_i + pp_i * pp_i;
-    }
+        // Canonical pre-sort guarantees strictly bit-identical IEEE-754 output under ANY input array permutation
+        for (int i = 1; i < n; ++i)
+        {
+            const RhidenMeshWorkPt key = work[i];
+            int j = i - 1;
+            while (j >= 0 && RhidenMeshCanonicalLess(key, work[j]))
+            {
+                work[j + 1] = work[j];
+                --j;
+            }
+            work[j + 1] = key;
+        }
 
-    // 2. Adaptive cumulative-weight k-NN bandwidth clamped against effective-mass d_char
-    //    - Identical to 0.65*d1NN + 0.35*d2NN when all weights == 1 and pairwise distances >= 0.03
-    //    - Pop-free (C^0/Lipschitz) when points fade in/out via Weight or collide (smoothstep(0.01, 0.03, d))
-    const double n_eff  = (w_sum > 2.0) ? w_sum : 2.0;
-    const double d_char = 1.0 / sqrt(n_eff);
-    const double soft   = static_cast<double>(out_req->Softness);
-    for (int i = 0; i < n; ++i)
-    {
-        if (work[i].Radius > 0.0f)
+        double w_sum = 0.0;
+        for (int i = 0; i < n; ++i)
+            w_sum += work[i].Weight;
+        if (w_sum <= 1e-9)
         {
-            work[i].Sigma = (work[i].Radius > 0.04f) ? static_cast<double>(work[i].Radius) : 0.04;
-            continue;
+            for (int i = 0; i < n; ++i)
+                work[i].Weight = 1.0;
+            w_sum = static_cast<double>(n);
         }
-        if (n == 1)
+
+        // 1. Convert each control point once to Rhiden Gnomonic Q4 = (I, T', P', s^2)
+        for (int i = 0; i < n; ++i)
         {
-            work[i].Sigma = 0.5;
-            continue;
+            double rn, gn, bn;
+            RhidenSrgb3ToLinNitsD(static_cast<double>(work[i].Color.x), static_cast<double>(work[i].Color.y), static_cast<double>(work[i].Color.z), kRhidenYPeak, rn, gn, bn);
+            double u[3];
+            RhidenLinearSrgbNitsToItpUnit(rn, gn, bn, u);
+            const double I_i  = RhidenClamp(u[0], 0.0, 1.0);
+            const double tp_i = kRhidenKItp * (params.beta * u[1] + params.shear * u[2]);
+            const double pp_i = kRhidenKItp * u[2];
+            work[i].Q4[0] = I_i;
+            work[i].Q4[1] = tp_i;
+            work[i].Q4[2] = pp_i;
+            work[i].Q4[3] = tp_i * tp_i + pp_i * pp_i;
         }
-        RhidenDistWeight pairs[IM_RHIDEN_MESH_MAX_POINTS];
-        int npairs = 0;
-        for (int j = 0; j < n; ++j)
+
+        // 2. Adaptive cumulative-weight k-NN bandwidth clamped against effective-mass d_char
+        //    - Identical to 0.65*d1NN + 0.35*d2NN when all weights == 1 and pairwise distances >= 0.03
+        //    - Pop-free (C^0/Lipschitz) when points fade in/out via Weight or collide (smoothstep(0.01, 0.03, d))
+        const double n_eff  = (w_sum > 2.0) ? w_sum : 2.0;
+        const double d_char = 1.0 / sqrt(n_eff);
+        const double soft   = static_cast<double>(out_req->Softness);
+        bool need_knn = false;
+        if (n > 1)
         {
-            if (j == i)
-                continue;
-            const double dx = static_cast<double>(work[j].Pos.x) - static_cast<double>(work[i].Pos.x);
-            const double dy = static_cast<double>(work[j].Pos.y) - static_cast<double>(work[i].Pos.y);
-            const double dij = sqrt(dx * dx + dy * dy);
-            const double c_ij = RhidenSmoothstep(0.01, 0.03, dij);
-            const double w_eff = work[j].Weight * c_ij;
-            if (w_eff > 1e-12)
+            for (int i = 0; i < n; ++i)
             {
-                pairs[npairs].d = dij;
-                pairs[npairs].w = w_eff;
-                ++npairs;
-            }
-        }
-        for (int a = 1; a < npairs; ++a)
-        {
-            const RhidenDistWeight key = pairs[a];
-            int b = a - 1;
-            while (b >= 0 && key.d < pairs[b].d)
-            {
-                pairs[b + 1] = pairs[b];
-                --b;
-            }
-            pairs[b + 1] = key;
-        }
-        auto quantile_d = [&](double target_w) -> double
-        {
-            if (npairs == 0)
-                return d_char;
-            double cum = 0.0;
-            double prev_d = pairs[0].d;
-            for (int k = 0; k < npairs; ++k)
-            {
-                if (cum + pairs[k].w >= target_w)
+                if (work[i].Radius <= 0.0f)
                 {
-                    if (cum <= 0.0)
-                        return pairs[k].d;
-                    const double frac = (target_w - cum) / ((pairs[k].w > 1e-12) ? pairs[k].w : 1e-12);
-                    return prev_d + frac * (pairs[k].d - prev_d);
+                    need_knn = true;
+                    break;
                 }
-                cum += pairs[k].w;
-                prev_d = pairs[k].d;
             }
-            const double rem = target_w - cum;
-            return (cum * prev_d + rem * d_char) / target_w;
-        };
-        const double d1 = quantile_d(1.0);
-        const double d2 = quantile_d(2.0);
-        const double d_loc = 0.65 * d1 + 0.35 * d2;
-        const double d_cl  = RhidenClamp(d_loc, 0.45 * d_char, 1.35 * d_char);
-        const double sig   = soft * d_cl;
-        work[i].Sigma = (sig > 0.04) ? sig : 0.04;
-    }
+        }
+        double dist_mat[IM_RHIDEN_MESH_MAX_POINTS][IM_RHIDEN_MESH_MAX_POINTS];
+        if (need_knn)
+        {
+            double wx_d[IM_RHIDEN_MESH_MAX_POINTS];
+            double wy_d[IM_RHIDEN_MESH_MAX_POINTS];
+            for (int i = 0; i < n; ++i)
+            {
+                wx_d[i] = static_cast<double>(work[i].Pos.x);
+                wy_d[i] = static_cast<double>(work[i].Pos.y);
+            }
+            for (int i = 0; i < n; ++i)
+            {
+                dist_mat[i][i] = 0.0;
+                const double xi = wx_d[i];
+                const double yi = wy_d[i];
+                int j = i + 1;
+#if IMGUI_RHIDEN_X64_SIMD
+                const __m128d vxi = _mm_set1_pd(xi);
+                const __m128d vyi = _mm_set1_pd(yi);
+                for (; j + 2 <= n; j += 2)
+                {
+                    const __m128d dx = _mm_sub_pd(_mm_loadu_pd(wx_d + j), vxi);
+                    const __m128d dy = _mm_sub_pd(_mm_loadu_pd(wy_d + j), vyi);
+                    const __m128d d2 = _mm_sqrt_pd(_mm_add_pd(_mm_mul_pd(dx, dx), _mm_mul_pd(dy, dy)));
+                    double dd[2];
+                    _mm_storeu_pd(dd, d2);
+                    dist_mat[i][j]     = dist_mat[j][i]     = dd[0];
+                    dist_mat[i][j + 1] = dist_mat[j + 1][i] = dd[1];
+                }
+#endif
+                for (; j < n; ++j)
+                {
+                    const double dx = wx_d[j] - xi;
+                    const double dy = wy_d[j] - yi;
+                    dist_mat[i][j] = dist_mat[j][i] = sqrt(dx * dx + dy * dy);
+                }
+            }
+        }
+        for (int i = 0; i < n; ++i)
+        {
+            if (work[i].Radius > 0.0f)
+            {
+                work[i].Sigma = (work[i].Radius > 0.04f) ? static_cast<double>(work[i].Radius) : 0.04;
+                continue;
+            }
+            if (n == 1)
+            {
+                work[i].Sigma = 0.5;
+                continue;
+            }
+            RhidenDistWeight pairs[IM_RHIDEN_MESH_MAX_POINTS];
+            int npairs = 0;
+            for (int j = 0; j < n; ++j)
+            {
+                if (j == i)
+                    continue;
+                const double dij = dist_mat[i][j];
+                const double c_ij = (dij >= 0.03) ? 1.0 : ((dij <= 0.01) ? 0.0 : RhidenSmoothstep(0.01, 0.03, dij));
+                const double w_eff = work[j].Weight * c_ij;
+                if (w_eff > 1e-12)
+                {
+                    pairs[npairs].d = dij;
+                    pairs[npairs].w = w_eff;
+                    ++npairs;
+                }
+            }
+            // Stable partial selection until cumulative weight reaches 2.0 (bit-identical to full sort, O(k*N) vs O(N^2))
+            double d1 = d_char;
+            double d2 = d_char;
+            if (npairs > 0)
+            {
+                bool used[IM_RHIDEN_MESH_MAX_POINTS];
+                memset(used, 0, sizeof(bool) * static_cast<size_t>(npairs));
+                double cum = 0.0;
+                double prev_d = 0.0;
+                bool got_d1 = false;
+                bool got_d2 = false;
+                for (int picked = 0; picked < npairs && !got_d2; ++picked)
+                {
+                    int best_k = -1;
+                    double best_d = 1e30;
+                    for (int k = 0; k < npairs; ++k)
+                    {
+                        if (!used[k] && pairs[k].d < best_d)
+                        {
+                            best_d = pairs[k].d;
+                            best_k = k;
+                        }
+                    }
+                    if (best_k < 0)
+                        break;
+                    used[best_k] = true;
+                    const double pk_d = pairs[best_k].d;
+                    const double pk_w = pairs[best_k].w;
+                    if (picked == 0)
+                        prev_d = pk_d;
+                    if (!got_d1 && cum + pk_w >= 1.0)
+                    {
+                        if (cum <= 0.0)
+                            d1 = pk_d;
+                        else
+                            d1 = prev_d + ((1.0 - cum) / ((pk_w > 1e-12) ? pk_w : 1e-12)) * (pk_d - prev_d);
+                        got_d1 = true;
+                    }
+                    if (!got_d2 && cum + pk_w >= 2.0)
+                    {
+                        if (cum <= 0.0)
+                            d2 = pk_d;
+                        else
+                            d2 = prev_d + ((2.0 - cum) / ((pk_w > 1e-12) ? pk_w : 1e-12)) * (pk_d - prev_d);
+                        got_d2 = true;
+                    }
+                    cum += pk_w;
+                    prev_d = pk_d;
+                }
+                if (!got_d1)
+                    d1 = (cum * prev_d + (1.0 - cum) * d_char) / 1.0;
+                if (!got_d2)
+                    d2 = (cum * prev_d + (2.0 - cum) * d_char) / 2.0;
+            }
+            const double d_loc = 0.65 * d1 + 0.35 * d2;
+            const double d_cl  = RhidenClamp(d_loc, 0.45 * d_char, 1.35 * d_char);
+            const double sig   = soft * d_cl;
+            work[i].Sigma = (sig > 0.04) ? sig : 0.04;
+        }
 
-    // 3. Rotation- and order-invariant 2x2 weighted PCA linearity collapse
-    double mean_x = 0.0, mean_y = 0.0;
-    for (int i = 0; i < n; ++i)
-    {
-        mean_x += work[i].Weight * static_cast<double>(work[i].Pos.x);
-        mean_y += work[i].Weight * static_cast<double>(work[i].Pos.y);
-    }
-    mean_x /= w_sum;
-    mean_y /= w_sum;
+        // 3. Rotation- and order-invariant 2x2 weighted PCA linearity collapse
+        double mean_x = 0.0, mean_y = 0.0;
+        for (int i = 0; i < n; ++i)
+        {
+            mean_x += work[i].Weight * static_cast<double>(work[i].Pos.x);
+            mean_y += work[i].Weight * static_cast<double>(work[i].Pos.y);
+        }
+        mean_x /= w_sum;
+        mean_y /= w_sum;
 
-    double e1x = 1.0, e1y = 0.0;
-    double rho = 1.0, beta = 0.0;
-    if (n >= 2)
-    {
-        double cxx = 0.0, cyy = 0.0, cxy = 0.0;
+        double e1x = 1.0, e1y = 0.0;
+        double rho = 1.0, beta = 0.0;
+        if (n >= 2)
+        {
+            double cxx = 0.0, cyy = 0.0, cxy = 0.0;
+            for (int i = 0; i < n; ++i)
+            {
+                const double dx = static_cast<double>(work[i].Pos.x) - mean_x;
+                const double dy = static_cast<double>(work[i].Pos.y) - mean_y;
+                cxx += work[i].Weight * dx * dx;
+                cyy += work[i].Weight * dy * dy;
+                cxy += work[i].Weight * dx * dy;
+            }
+            cxx /= w_sum;
+            cyy /= w_sum;
+            cxy /= w_sum;
+
+            const double tr   = cxx + cyy;
+            const double disc = hypot(cxx - cyy, 2.0 * cxy);
+            const double lam1 = 0.5 * (tr + disc);
+            const double lam2 = (0.5 * (tr - disc) > 0.0) ? (0.5 * (tr - disc)) : 0.0;
+            if (lam1 >= 1e-9)
+            {
+                rho = sqrt(lam2 / lam1);
+                if (disc >= 1e-12)
+                {
+                    const double ang = 0.5 * atan2(2.0 * cxy, cxx - cyy);
+                    e1x = cos(ang);
+                    e1y = sin(ang);
+                }
+                beta = 1.0 - RhidenSmoothstep(
+                    static_cast<double>(out_req->LinearityThresholdLo),
+                    static_cast<double>(out_req->LinearityThresholdHi),
+                    rho);
+            }
+        }
+
+        // 4. Project onto major axis e1 and canonically sort stops ascending
         for (int i = 0; i < n; ++i)
         {
             const double dx = static_cast<double>(work[i].Pos.x) - mean_x;
             const double dy = static_cast<double>(work[i].Pos.y) - mean_y;
-            cxx += work[i].Weight * dx * dx;
-            cyy += work[i].Weight * dy * dy;
-            cxy += work[i].Weight * dx * dy;
+            work[i].ProjU =  dx * e1x + dy * e1y;
+            work[i].PerpU = -dx * e1y + dy * e1x;
         }
-        cxx /= w_sum;
-        cyy /= w_sum;
-        cxy /= w_sum;
-
-        const double tr   = cxx + cyy;
-        const double disc = hypot(cxx - cyy, 2.0 * cxy);
-        const double lam1 = 0.5 * (tr + disc);
-        const double lam2 = (0.5 * (tr - disc) > 0.0) ? (0.5 * (tr - disc)) : 0.0;
-        if (lam1 >= 1e-9)
+        for (int i = 1; i < n; ++i)
         {
-            rho = sqrt(lam2 / lam1);
-            if (disc >= 1e-12)
+            const RhidenMeshWorkPt key = work[i];
+            int j = i - 1;
+            while (j >= 0 && RhidenMeshProjLess(key, work[j]))
             {
-                const double ang = 0.5 * atan2(2.0 * cxy, cxx - cyy);
-                e1x = cos(ang);
-                e1y = sin(ang);
+                work[j + 1] = work[j];
+                --j;
             }
-            beta = 1.0 - RhidenSmoothstep(
-                static_cast<double>(out_req->LinearityThresholdLo),
-                static_cast<double>(out_req->LinearityThresholdHi),
-                rho);
+            work[j + 1] = key;
         }
-    }
 
-    // 4. Project onto major axis e1 and canonically sort stops ascending
-    for (int i = 0; i < n; ++i)
-    {
-        const double dx = static_cast<double>(work[i].Pos.x) - mean_x;
-        const double dy = static_cast<double>(work[i].Pos.y) - mean_y;
-        work[i].ProjU =  dx * e1x + dy * e1y;
-        work[i].PerpU = -dx * e1y + dy * e1x;
-    }
-    for (int i = 1; i < n; ++i)
-    {
-        const RhidenMeshWorkPt key = work[i];
-        int j = i - 1;
-        while (j >= 0 && RhidenMeshProjLess(key, work[j]))
+        static_slot->hash     = key_h;
+        static_slot->count    = n;
+        static_slot->sr_eff   = sr_can;
+        static_slot->softness = soft_can;
+        static_slot->lin_lo   = lin_lo_can;
+        static_slot->lin_hi   = lin_hi_can;
+        memcpy(static_slot->raw_pts, raw_pts, raw_bytes);
+        static_slot->Axis[0]    = static_cast<float>(e1x);
+        static_slot->Axis[1]    = static_cast<float>(e1y);
+        static_slot->MeanPos[0] = static_cast<float>(mean_x);
+        static_slot->MeanPos[1] = static_cast<float>(mean_y);
+        static_slot->BetaD      = beta;
+        static_slot->Beta       = static_cast<float>(beta);
+        static_slot->Rho        = static_cast<float>(rho);
+        for (int i = 0; i < n; ++i)
         {
-            work[j + 1] = work[j];
-            --j;
+            static_slot->base_pos[i][0] = work[i].Pos.x;
+            static_slot->base_pos[i][1] = work[i].Pos.y;
+            static_slot->base_x[i]      = work[i].Pos.x;
+            static_slot->base_y[i]      = work[i].Pos.y;
+            static_slot->Q4[i][0]       = static_cast<float>(work[i].Q4[0]);
+            static_slot->Q4[i][1]       = static_cast<float>(work[i].Q4[1]);
+            static_slot->Q4[i][2]       = static_cast<float>(work[i].Q4[2]);
+            static_slot->Q4[i][3]       = static_cast<float>(work[i].Q4[3]);
+            static_slot->Sigma[i]       = static_cast<float>(work[i].Sigma);
+            const double w_cl           = (work[i].Weight > 1e-6) ? work[i].Weight : 1e-6;
+            static_slot->Eta[i]         = static_cast<float>(log(w_cl));
+            static_slot->ProjU[i]       = static_cast<float>(work[i].ProjU);
         }
-        work[j + 1] = key;
+        static_slot->valid = true;
     }
 
+    static_slot->lru_tick = ++g_RhidenMeshStaticCache.tick;
     out_req->Count   = n;
-    out_req->Axis    = ImVec2(static_cast<float>(e1x), static_cast<float>(e1y));
-    out_req->MeanPos = ImVec2(static_cast<float>(mean_x), static_cast<float>(mean_y));
-    out_req->Beta    = static_cast<float>(beta);
-    out_req->Rho     = static_cast<float>(rho);
+    out_req->Axis    = ImVec2(static_slot->Axis[0], static_slot->Axis[1]);
+    out_req->MeanPos = ImVec2(static_slot->MeanPos[0], static_slot->MeanPos[1]);
+    out_req->Beta    = static_slot->Beta;
+    out_req->Rho     = static_slot->Rho;
+    memcpy(out_req->Q4,    static_slot->Q4,    sizeof(ImVec4) * static_cast<size_t>(n));
+    memcpy(out_req->Sigma, static_slot->Sigma, sizeof(float)  * static_cast<size_t>(n));
+    memcpy(out_req->Eta,   static_slot->Eta,   sizeof(float)  * static_cast<size_t>(n));
+    memcpy(out_req->ProjU, static_slot->ProjU, sizeof(float)  * static_cast<size_t>(n));
+
     const double flow_amp   = static_cast<double>(out_req->FlowAmplitude);
     const double flow_freq  = static_cast<double>(out_req->FlowFrequency);
     const double flow_phase = static_cast<double>(out_req->Time) * static_cast<double>(out_req->FlowSpeed);
-    for (int i = 0; i < n; ++i)
+    const double scale_2d   = 1.0 - RhidenClamp(static_slot->BetaD, 0.0, 1.0);
+    if (n > 1 && flow_amp > 1e-6 && static_slot->BetaD < 1.0 - 1e-6 && scale_2d > 1e-6)
     {
-        out_req->Q4[i]    = ImVec4(static_cast<float>(work[i].Q4[0]), static_cast<float>(work[i].Q4[1]),
-                                   static_cast<float>(work[i].Q4[2]), static_cast<float>(work[i].Q4[3]));
-        double ax = static_cast<double>(work[i].Pos.x);
-        double ay = static_cast<double>(work[i].Pos.y);
-        if (n > 1 && flow_amp > 1e-6 && beta < 1.0 - 1e-6)
-            RhidenMeshAdvectPoint(ax, ay, flow_amp, flow_freq, flow_phase, beta, ax, ay);
-        out_req->Pos[i]   = ImVec2(static_cast<float>(ax), static_cast<float>(ay));
-        out_req->Sigma[i] = static_cast<float>(work[i].Sigma);
-        const double w_cl = (work[i].Weight > 1e-6) ? work[i].Weight : 1e-6;
-        out_req->Eta[i]   = static_cast<float>(log(w_cl));
-        out_req->ProjU[i] = static_cast<float>(work[i].ProjU);
+        double k1, k2, L, vscale;
+        RhidenMeshFlowParams(flow_freq, k1, k2, L, vscale);
+        (void)L;
+        const double h  = (0.88 * flow_amp * scale_2d / vscale) * 0.25;
+        const double g0 = 0.55 * cos(0.55 * flow_phase);
+        const double p1 = RhidenWrapTwoPiD(0.85 * flow_phase);
+        const double p2 = RhidenWrapTwoPiD(-0.65 * flow_phase);
+#if IMGUI_RHIDEN_X64_SIMD
+        if (n >= 6 && RhidenHasAvx2Fma())
+            RhidenMeshAdvectBatchAvx2(static_slot->base_x, static_slot->base_y, n, static_cast<float>(k1), static_cast<float>(k2), static_cast<float>(h), static_cast<float>(g0), static_cast<float>(p1), static_cast<float>(p2), out_req->Pos);
+        else
+            RhidenMeshAdvectBatchSse2(static_slot->base_x, static_slot->base_y, n, static_cast<float>(k1), static_cast<float>(k2), static_cast<float>(h), static_cast<float>(g0), static_cast<float>(p1), static_cast<float>(p2), out_req->Pos);
+#else
+        for (int i = 0; i < n; ++i)
+        {
+            double ax = static_cast<double>(static_slot->base_pos[i][0]);
+            double ay = static_cast<double>(static_slot->base_pos[i][1]);
+            RhidenMeshAdvectPointPrepared(ax, ay, k1, k2, h, g0, p1, p2, ax, ay);
+            out_req->Pos[i] = ImVec2(static_cast<float>(ax), static_cast<float>(ay));
+        }
+#endif
+    }
+    else
+    {
+        memcpy(out_req->Pos, static_slot->base_pos, sizeof(ImVec2) * static_cast<size_t>(n));
     }
 }
 
@@ -5599,6 +9760,41 @@ ImGui::RGB ImGui::RhidenMeshEvalUVLinear(const ImGuiRhidenMeshRequest& req, floa
     if (n == 1)
         return decode_contained(req.Q4[0].x, req.Q4[0].y, req.Q4[0].z);
 
+#if IMGUI_RHIDEN_X64_SIMD
+    // Fast single-UV 2-D SIMD path (exact parity with RhidenMeshEvalUVBatch2D + exact FP64 OOG fallback)
+    if (req.Beta <= 1e-6f && (req.MaxInfluences <= 0 || req.MaxInfluences >= n))
+    {
+        float xf = u, yf = v;
+        if (req.FlowAmplitude > 1e-6f)
+        {
+            const float phase = ((time_sec >= 0.0f) ? time_sec : req.Time) * req.FlowSpeed;
+            RhidenMeshWarpUVF32(xf, yf, req.FlowAmplitude, req.FlowFrequency, phase, xf, yf);
+        }
+        float qf[4];
+        if (n > 4 && RhidenHasAvx2Fma())
+            RhidenMeshSoftmaxAvx2(req, n, xf, yf, qf);
+        else
+            RhidenMeshSoftmaxSse2(req, n, xf, yf, qf);
+        float tp = qf[1];
+        float pp = qf[2];
+        if (req.Vitality > 0.0f)
+        {
+            const float s2 = tp * tp + pp * pp;
+            const float e2 = (qf[3] > s2) ? qf[3] : s2;
+            constexpr float kMeshVitEps2 = 324.0f;
+            const float den  = s2 + kMeshVitEps2;
+            const float phi  = s2 / den;
+            const float gain = 1.0f + req.Vitality * phi * (sqrtf((e2 + kMeshVitEps2) / den) - 1.0f);
+            tp *= gain;
+            pp *= gain;
+        }
+        float lin[3];
+        if (RhidenGnomonicToRgbFastSse2(qf[0], tp, pp, at.params, false, lin))
+            return { lin[0], lin[1], lin[2] };
+        return decode_contained(static_cast<double>(qf[0]), static_cast<double>(tp), static_cast<double>(pp));
+    }
+#endif
+
     // 1. Strictly diffeomorphic, Jacobian-normalized boundary-contained curl warp (div(v) == 0, zero mirror seams).
     //    Primary sweeping motion comes from smooth RK2 control-point advection in RhidenMeshSolve so high Motion/Speed
     //    never folds or marbles the color map.
@@ -5616,66 +9812,117 @@ ImGui::RGB ImGui::RhidenMeshEvalUVLinear(const ImGuiRhidenMeshRequest& req, floa
     double q2d[4] = { 0.0, 0.0, 0.0, 0.0 };
     if (beta < 1.0 - 1e-6)
     {
-        double logits[IM_RHIDEN_MESH_MAX_POINTS];
-        double l_max = -1e30;
-        for (int i = 0; i < n; ++i)
+#if IMGUI_RHIDEN_X64_SIMD
+        if (req.MaxInfluences <= 0 || req.MaxInfluences >= n)
         {
-            const double dx  = x - static_cast<double>(req.Pos[i].x);
-            const double dy  = y - static_cast<double>(req.Pos[i].y);
-            const double sig = (req.Sigma[i] > 1e-4f) ? static_cast<double>(req.Sigma[i]) : 1e-4;
-            const double l   = -(dx * dx + dy * dy) / (2.0 * sig * sig) + static_cast<double>(req.Eta[i]);
-            logits[i] = l;
-            if (l > l_max) l_max = l;
+            float q2f[4];
+            if (n > 4 && RhidenHasAvx2Fma())
+                RhidenMeshSoftmaxAvx2(req, n, static_cast<float>(x), static_cast<float>(y), q2f);
+            else
+                RhidenMeshSoftmaxSse2(req, n, static_cast<float>(x), static_cast<float>(y), q2f);
+            q2d[0] = q2f[0]; q2d[1] = q2f[1]; q2d[2] = q2f[2]; q2d[3] = q2f[3];
         }
-        double uw[IM_RHIDEN_MESH_MAX_POINTS];
-        double sum_u = 0.0;
-        for (int i = 0; i < n; ++i)
+        else
+#endif
         {
-            const double dl = logits[i] - l_max;
-            const double val = (dl > -24.0) ? exp(dl) : 0.0;
-            uw[i] = val;
-            sum_u += val;
-        }
-
-        if (req.MaxInfluences > 0 && req.MaxInfluences < n)
-        {
-            // C^1 smooth squared shifted top-K cap: w_raw = max(u_i - u_(K+1), 0)^2
-            const int k_cap = (req.MaxInfluences < IM_RHIDEN_MESH_MAX_POINTS) ? req.MaxInfluences : (IM_RHIDEN_MESH_MAX_POINTS - 1);
-            double top_u[IM_RHIDEN_MESH_MAX_POINTS];
-            for (int r = 0; r <= k_cap; ++r) top_u[r] = 0.0;
+            double logits[IM_RHIDEN_MESH_MAX_POINTS];
+            double l_max = -1e30;
             for (int i = 0; i < n; ++i)
             {
-                const double val = uw[i];
-                if (val > top_u[k_cap])
+                const double dx  = x - static_cast<double>(req.Pos[i].x);
+                const double dy  = y - static_cast<double>(req.Pos[i].y);
+                const double sig = (req.Sigma[i] > 1e-4f) ? static_cast<double>(req.Sigma[i]) : 1e-4;
+                const double l   = -(dx * dx + dy * dy) / (2.0 * sig * sig) + static_cast<double>(req.Eta[i]);
+                logits[i] = l;
+                if (l > l_max) l_max = l;
+            }
+            double uw[IM_RHIDEN_MESH_MAX_POINTS];
+            double sum_u = 0.0;
+#if IMGUI_RHIDEN_X64_SIMD
+            {
+                const __m128 vcut = _mm_set1_ps(-24.0f);
+                int i = 0;
+                for (; i + 4 <= n; i += 4)
                 {
-                    int pos = k_cap;
-                    while (pos > 0 && val > top_u[pos - 1])
-                    {
-                        top_u[pos] = top_u[pos - 1];
-                        --pos;
-                    }
-                    top_u[pos] = val;
+                    const __m128 dl = _mm_set_ps(
+                        static_cast<float>(logits[i + 3] - l_max),
+                        static_cast<float>(logits[i + 2] - l_max),
+                        static_cast<float>(logits[i + 1] - l_max),
+                        static_cast<float>(logits[i + 0] - l_max));
+                    const __m128 ex = _mm_and_ps(_mm_cmpgt_ps(dl, vcut), RhidenExpPsSse2(dl));
+                    float tmp[4];
+                    _mm_storeu_ps(tmp, ex);
+                    for (int k = 0; k < 4; ++k) { uw[i + k] = tmp[k]; sum_u += tmp[k]; }
+                }
+                for (; i < n; ++i)
+                {
+                    const double dl = logits[i] - l_max;
+                    const double val = (dl > -24.0) ? RhidenExp2D(dl * kSimdInvLn2) : 0.0;
+                    uw[i] = val;
+                    sum_u += val;
                 }
             }
-            const double u_cut = top_u[k_cap];
-            double w_raw[IM_RHIDEN_MESH_MAX_POINTS];
-            double sum_w = 0.0;
+#else
             for (int i = 0; i < n; ++i)
             {
-                const double d = uw[i] - u_cut;
-                w_raw[i] = (d > 0.0) ? (d * d) : 0.0;
-                sum_w += w_raw[i];
+                const double dl = logits[i] - l_max;
+                const double val = (dl > -24.0) ? RhidenExp2D(dl * kSimdInvLn2) : 0.0;
+                uw[i] = val;
+                sum_u += val;
             }
-            if (sum_w > 1e-18)
+#endif
+            if (req.MaxInfluences > 0 && req.MaxInfluences < n)
             {
-                const double inv_w = 1.0 / sum_w;
+                // C^1 smooth squared shifted top-K cap: w_raw = max(u_i - u_(K+1), 0)^2
+                const int k_cap = (req.MaxInfluences < IM_RHIDEN_MESH_MAX_POINTS) ? req.MaxInfluences : (IM_RHIDEN_MESH_MAX_POINTS - 1);
+                double top_u[IM_RHIDEN_MESH_MAX_POINTS];
+                for (int r = 0; r <= k_cap; ++r) top_u[r] = 0.0;
                 for (int i = 0; i < n; ++i)
                 {
-                    const double wi = w_raw[i] * inv_w;
-                    q2d[0] += wi * static_cast<double>(req.Q4[i].x);
-                    q2d[1] += wi * static_cast<double>(req.Q4[i].y);
-                    q2d[2] += wi * static_cast<double>(req.Q4[i].z);
-                    q2d[3] += wi * static_cast<double>(req.Q4[i].w);
+                    const double val = uw[i];
+                    if (val > top_u[k_cap])
+                    {
+                        int pos = k_cap;
+                        while (pos > 0 && val > top_u[pos - 1])
+                        {
+                            top_u[pos] = top_u[pos - 1];
+                            --pos;
+                        }
+                        top_u[pos] = val;
+                    }
+                }
+                const double u_cut = top_u[k_cap];
+                double w_raw[IM_RHIDEN_MESH_MAX_POINTS];
+                double sum_w = 0.0;
+                for (int i = 0; i < n; ++i)
+                {
+                    const double d = uw[i] - u_cut;
+                    w_raw[i] = (d > 0.0) ? (d * d) : 0.0;
+                    sum_w += w_raw[i];
+                }
+                if (sum_w > 1e-18)
+                {
+                    const double inv_w = 1.0 / sum_w;
+                    for (int i = 0; i < n; ++i)
+                    {
+                        const double wi = w_raw[i] * inv_w;
+                        q2d[0] += wi * static_cast<double>(req.Q4[i].x);
+                        q2d[1] += wi * static_cast<double>(req.Q4[i].y);
+                        q2d[2] += wi * static_cast<double>(req.Q4[i].z);
+                        q2d[3] += wi * static_cast<double>(req.Q4[i].w);
+                    }
+                }
+                else
+                {
+                    const double inv_u = 1.0 / ((sum_u > 1e-18) ? sum_u : 1.0);
+                    for (int i = 0; i < n; ++i)
+                    {
+                        const double wi = uw[i] * inv_u;
+                        q2d[0] += wi * static_cast<double>(req.Q4[i].x);
+                        q2d[1] += wi * static_cast<double>(req.Q4[i].y);
+                        q2d[2] += wi * static_cast<double>(req.Q4[i].z);
+                        q2d[3] += wi * static_cast<double>(req.Q4[i].w);
+                    }
                 }
             }
             else
@@ -5689,18 +9936,6 @@ ImGui::RGB ImGui::RhidenMeshEvalUVLinear(const ImGuiRhidenMeshRequest& req, floa
                     q2d[2] += wi * static_cast<double>(req.Q4[i].z);
                     q2d[3] += wi * static_cast<double>(req.Q4[i].w);
                 }
-            }
-        }
-        else
-        {
-            const double inv_u = 1.0 / ((sum_u > 1e-18) ? sum_u : 1.0);
-            for (int i = 0; i < n; ++i)
-            {
-                const double wi = uw[i] * inv_u;
-                q2d[0] += wi * static_cast<double>(req.Q4[i].x);
-                q2d[1] += wi * static_cast<double>(req.Q4[i].y);
-                q2d[2] += wi * static_cast<double>(req.Q4[i].z);
-                q2d[3] += wi * static_cast<double>(req.Q4[i].w);
             }
         }
     }
@@ -5782,12 +10017,121 @@ ImGui::RGB ImGui::RhidenMeshEvalUVLinear(const ImGuiRhidenMeshRequest& req, floa
 
 ImVec4 ImGui::RhidenMeshEvalUV(const ImGuiRhidenMeshRequest& req, float u, float v, float time_sec)
 {
+#if IMGUI_RHIDEN_X64_SIMD
+    const int n = ImClamp(req.Count, 0, IM_RHIDEN_MESH_MAX_POINTS);
+    if (n > 1 && req.Beta <= 1e-6f && (req.MaxInfluences <= 0 || req.MaxInfluences >= n))
+    {
+        const RhidenBoundaryAtlas& at = GetRhidenAtlasForSurround(static_cast<double>(req.SurroundSr));
+        float xf = u, yf = v;
+        if (req.FlowAmplitude > 1e-6f)
+        {
+            const float phase = ((time_sec >= 0.0f) ? time_sec : req.Time) * req.FlowSpeed;
+            RhidenMeshWarpUVF32(xf, yf, req.FlowAmplitude, req.FlowFrequency, phase, xf, yf);
+        }
+        float qf[4];
+        if (n > 4 && RhidenHasAvx2Fma())
+            RhidenMeshSoftmaxAvx2(req, n, xf, yf, qf);
+        else
+            RhidenMeshSoftmaxSse2(req, n, xf, yf, qf);
+        float tp = qf[1];
+        float pp = qf[2];
+        if (req.Vitality > 0.0f)
+        {
+            const float s2 = tp * tp + pp * pp;
+            const float e2 = (qf[3] > s2) ? qf[3] : s2;
+            constexpr float kMeshVitEps2 = 324.0f;
+            const float den  = s2 + kMeshVitEps2;
+            const float phi  = s2 / den;
+            const float gain = 1.0f + req.Vitality * phi * (sqrtf((e2 + kMeshVitEps2) / den) - 1.0f);
+            tp *= gain;
+            pp *= gain;
+        }
+        float srgb[3];
+        if (!RhidenGnomonicToRgbFastSse2(qf[0], tp, pp, at.params, true, srgb))
+        {
+            double rn, gn, bn, sr_r, sr_g, sr_b;
+            RhidenContainGnomonicToLinearSrgbNits(static_cast<double>(qf[0]), static_cast<double>(tp), static_cast<double>(pp), at, rn, gn, bn);
+            RhidenLinNits3ToSrgbD(rn, gn, bn, 1.0 / kRhidenYPeak, sr_r, sr_g, sr_b);
+            srgb[0] = static_cast<float>(sr_r);
+            srgb[1] = static_cast<float>(sr_g);
+            srgb[2] = static_cast<float>(sr_b);
+        }
+        return ImVec4(srgb[0], srgb[1], srgb[2], ImClamp(req.Alpha, 0.0f, 1.0f));
+    }
+#endif
     const RGB lin = RhidenMeshEvalUVLinear(req, u, v, time_sec);
+    double sr_r, sr_g, sr_b;
+    RhidenLinNits3ToSrgbD(static_cast<double>(lin.r), static_cast<double>(lin.g), static_cast<double>(lin.b), 1.0, sr_r, sr_g, sr_b);
     return ImVec4(
-        static_cast<float>(RhidenLinearToSrgb(static_cast<double>(lin.r))),
-        static_cast<float>(RhidenLinearToSrgb(static_cast<double>(lin.g))),
-        static_cast<float>(RhidenLinearToSrgb(static_cast<double>(lin.b))),
+        static_cast<float>(sr_r),
+        static_cast<float>(sr_g),
+        static_cast<float>(sr_b),
         ImClamp(req.Alpha, 0.0f, 1.0f));
+}
+
+namespace ImGui
+{
+    // Internal SIMD-batched UV evaluator (shared by imgui_draw.cpp CPU mesh fallback & ModernMesh.h grid evaluation)
+    void RhidenMeshEvalUVBatch(const ImGuiRhidenMeshRequest& req, const float* us, const float* vs, int count, ImVec4* out_srgb, float time_sec = -1.0f)
+    {
+        if (!us || !vs || !out_srgb || count <= 0)
+            return;
+        const float alpha = ImClamp(req.Alpha, 0.0f, 1.0f);
+        const int n = ImClamp(req.Count, 0, IM_RHIDEN_MESH_MAX_POINTS);
+        if (n <= 0)
+        {
+            const ImVec4 zero_col(0.0f, 0.0f, 0.0f, alpha);
+            for (int i = 0; i < count; ++i)
+                out_srgb[i] = zero_col;
+            return;
+        }
+        const RhidenBoundaryAtlas& at = GetRhidenAtlasForSurround(static_cast<double>(req.SurroundSr));
+        if (n == 1)
+        {
+            double rn, gn, bn, sr_r, sr_g, sr_b;
+            RhidenContainGnomonicToLinearSrgbNits(req.Q4[0].x, req.Q4[0].y, req.Q4[0].z, at, rn, gn, bn);
+            RhidenLinNits3ToSrgbD(rn, gn, bn, 1.0 / kRhidenYPeak, sr_r, sr_g, sr_b);
+            const ImVec4 c(static_cast<float>(sr_r), static_cast<float>(sr_g), static_cast<float>(sr_b), alpha);
+            for (int i = 0; i < count; ++i)
+                out_srgb[i] = c;
+            return;
+        }
+
+        const bool do_warp = (req.FlowAmplitude > 1e-6f);
+        double k1 = 0.0, k2 = 0.0, h = 0.0, g0 = 0.0, p1 = 0.0, p2 = 0.0;
+        if (do_warp)
+        {
+            const double phase = static_cast<double>((time_sec >= 0.0f) ? time_sec : req.Time) * static_cast<double>(req.FlowSpeed);
+            RhidenMeshPrepareWarp(static_cast<double>(req.FlowAmplitude), static_cast<double>(req.FlowFrequency), phase, k1, k2, h, g0, p1, p2);
+        }
+
+        const double beta = RhidenClamp(static_cast<double>(req.Beta), 0.0, 1.0);
+#if IMGUI_RHIDEN_X64_SIMD
+        if (beta <= 1e-6 && (req.MaxInfluences <= 0 || req.MaxInfluences >= n))
+        {
+            RhidenMeshBatchSoa soa;
+            for (int i = 0; i < n; ++i)
+            {
+                soa.px[i] = req.Pos[i].x;
+                soa.py[i] = req.Pos[i].y;
+                const float sig = (req.Sigma[i] > 1e-4f) ? req.Sigma[i] : 1e-4f;
+                soa.neg_inv_2sig2[i] = -0.5f / (sig * sig);
+                soa.eta[i] = req.Eta[i];
+                soa.q0[i]  = req.Q4[i].x;
+                soa.q1[i]  = req.Q4[i].y;
+                soa.q2[i]  = req.Q4[i].z;
+                soa.q3[i]  = req.Q4[i].w;
+            }
+            if (count >= 6 && RhidenHasAvx2Fma())
+                RhidenMeshEvalUVBatch2DAvx2(soa, n, do_warp, static_cast<float>(k1), static_cast<float>(k2), static_cast<float>(h), static_cast<float>(g0), static_cast<float>(p1), static_cast<float>(p2), req.Vitality, alpha, at, us, vs, count, out_srgb);
+            else
+                RhidenMeshEvalUVBatch2DSse2(soa, n, do_warp, static_cast<float>(k1), static_cast<float>(k2), static_cast<float>(h), static_cast<float>(g0), static_cast<float>(p1), static_cast<float>(p2), req.Vitality, alpha, at, us, vs, count, out_srgb);
+            return;
+        }
+#endif
+        for (int i = 0; i < count; ++i)
+            out_srgb[i] = RhidenMeshEvalUV(req, us[i], vs[i], time_sec);
+    }
 }
 
 //-----------------------------------------------------------------------------

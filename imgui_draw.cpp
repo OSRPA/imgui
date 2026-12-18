@@ -42,6 +42,12 @@ Index of this file:
 
 #include <stdio.h>      // vsnprintf, sscanf, printf
 #include <stdint.h>     // intptr_t
+#if (defined(_M_X64) || defined(_M_AMD64) || defined(__x86_64__)) && !defined(IMGUI_DISABLE_RHIDEN_SIMD)
+#define IMGUI_DRAW_X64_SSE2 1
+#include <emmintrin.h>
+#else
+#define IMGUI_DRAW_X64_SSE2 0
+#endif
 
 // Visual Studio warnings
 #ifdef _MSC_VER
@@ -2695,6 +2701,49 @@ static float ApproxApothem(int num_segments)
     return ((4.058712f * u * u) - 4.934802f) * u * u + 1.0f;
 }
 
+namespace
+{
+    // Plain .bss POD unit-circle LUT for regular N-gons (3..96 segments): eliminates repeated ImCos/ImSin in AddCircle/AddCircleFilled.
+    constexpr int kRhidenCircleLutMaxN     = 96;
+    constexpr int kRhidenCircleLutMaxSlots = 12;
+
+    struct RhidenCircleLutEntry
+    {
+        int   n;
+        float inv_cos_pi_n;
+        float cos_v[kRhidenCircleLutMaxN];
+        float sin_v[kRhidenCircleLutMaxN];
+    };
+
+    struct RhidenCircleLutPod
+    {
+        RhidenCircleLutEntry slots[kRhidenCircleLutMaxSlots];
+        int next_slot;
+    };
+
+    RhidenCircleLutPod g_RhidenCircleLut; // plain .bss POD
+
+    static const RhidenCircleLutEntry* RhidenGetCircleLut(int n)
+    {
+        for (int i = 0; i < kRhidenCircleLutMaxSlots; ++i)
+            if (g_RhidenCircleLut.slots[i].n == n)
+                return &g_RhidenCircleLut.slots[i];
+
+        RhidenCircleLutEntry& e = g_RhidenCircleLut.slots[g_RhidenCircleLut.next_slot];
+        g_RhidenCircleLut.next_slot = (g_RhidenCircleLut.next_slot + 1) % kRhidenCircleLutMaxSlots;
+        e.n = n;
+        e.inv_cos_pi_n = 1.0f / ImCos(IM_PI / (float)n);
+        const float step = (IM_PI * 2.0f) / (float)n;
+        for (int i = 0; i < n; ++i)
+        {
+            const float a = step * (float)i;
+            e.cos_v[i] = ImCos(a);
+            e.sin_v[i] = ImSin(a);
+        }
+        return &e;
+    }
+}
+
 void ImDrawList::AddCircle(const ImVec2& center, float radius, ImU32 col, int num_segments, float thickness, ImDrawFlags flags)
 {
     if ((col & IM_COL32_A_MASK) == 0)
@@ -2740,6 +2789,23 @@ void ImDrawList::AddCircle(const ImVec2& center, float radius, ImU32 col, int nu
             num_segments = _CalcCircleAutoSegmentCount(outer_radius);
         num_segments = ImClamp(num_segments, 3, IM_DRAWLIST_CIRCLE_AUTO_SEGMENT_MAX);
 
+        if (num_segments <= kRhidenCircleLutMaxN && IM_HAS_ROUNDING(radius))
+        {
+            const RhidenCircleLutEntry* lut = RhidenGetCircleLut(num_segments);
+            const float cx = center.x, cy = center.y;
+            const float* cs = lut->cos_v;
+            const float* sn = lut->sin_v;
+            ImVec2 pts[kRhidenCircleLutMaxN];
+            for (int i = 0; i < num_segments; ++i)
+            {
+                pts[i].x = cx + cs[i] * radius;
+                pts[i].y = cy + sn[i] * radius;
+            }
+            const float edge_dist = radius * ApproxApothem(num_segments);
+            _AddPolyline(pts, num_segments, col, thickness, ImDrawFlags_Closed | ImDrawFlags_JoinMiter | stroke_pos, edge_dist);
+            return;
+        }
+
         // Because we are filling a closed shape we remove 1 from the count of segments/points
         const float a_max = (IM_PI * 2.0f) * ((float)num_segments - 1.0f) / (float)num_segments;
         PathArcTo(center, radius, 0.0f, a_max, num_segments - 1);
@@ -2771,6 +2837,95 @@ void ImDrawList::AddCircleFilled(const ImVec2& center, float radius, ImU32 col, 
         radius = min_radius;
     }
 
+    const int segs = (num_segments <= 0) ? _CalcCircleAutoSegmentCount(radius) : ImClamp(num_segments, 3, IM_DRAWLIST_CIRCLE_AUTO_SEGMENT_MAX);
+    if (segs >= 4 && segs <= kRhidenCircleLutMaxN && IM_HAS_ROUNDING(radius))
+    {
+        // Direct regular-N-gon miter-AA emitter (mathematically identical to AddConvexPolyFilled + JoinMiter; zero _Path/TempBuffer/trig/rsqrt)
+        const RhidenCircleLutEntry* lut = RhidenGetCircleLut(segs);
+        const float* cs = lut->cos_v;
+        const float* sn = lut->sin_v;
+        const float cx = center.x, cy = center.y;
+        const ImVec2 uv = _Data->TexUvWhitePixel;
+
+        if (Flags & ImDrawFlags_AAFill)
+        {
+            const float miter_aa = (_FringeScale * 0.5f) * lut->inv_cos_pi_n;
+            const float r_in  = radius - miter_aa;
+            const float r_out = radius + miter_aa;
+            const ImU32 col_trans = col & ~IM_COL32_A_MASK;
+
+            const int vtx_count = segs * 2;
+            const int idx_count = (segs * 3 - 2) * 3;
+            PrimReserve(idx_count, vtx_count);
+
+            ImDrawVert* v_in  = _VtxWritePtr;
+            ImDrawVert* v_out = _VtxWritePtr + segs;
+            for (int i = 0; i < segs; ++i)
+            {
+                const float c = cs[i], s = sn[i];
+                v_in[i].pos.x  = cx + c * r_in;
+                v_in[i].pos.y  = cy + s * r_in;
+                v_in[i].uv     = uv;
+                v_in[i].col    = col;
+                v_out[i].pos.x = cx + c * r_out;
+                v_out[i].pos.y = cy + s * r_out;
+                v_out[i].uv    = uv;
+                v_out[i].col   = col_trans;
+            }
+            const unsigned int inner_base = _VtxCurrentIdx;
+            const unsigned int outer_base = inner_base + (unsigned int)segs;
+            ImDrawIdx* idx_w = _IdxWritePtr;
+            for (int i0 = segs - 1, i1 = 0; i1 < segs; i0 = i1++)
+            {
+                const ImDrawIdx po = (ImDrawIdx)(outer_base + (unsigned int)i0);
+                const ImDrawIdx co = (ImDrawIdx)(outer_base + (unsigned int)i1);
+                const ImDrawIdx ci = (ImDrawIdx)(inner_base + (unsigned int)i1);
+                const ImDrawIdx pi = (ImDrawIdx)(inner_base + (unsigned int)i0);
+                idx_w[0] = po; idx_w[1] = co; idx_w[2] = ci;
+                idx_w[3] = po; idx_w[4] = ci; idx_w[5] = pi;
+                idx_w += 6;
+            }
+            const ImDrawIdx v0 = (ImDrawIdx)inner_base;
+            for (int i = 2; i < segs; ++i)
+            {
+                idx_w[0] = v0;
+                idx_w[1] = (ImDrawIdx)(inner_base + (unsigned int)(i - 1));
+                idx_w[2] = (ImDrawIdx)(inner_base + (unsigned int)i);
+                idx_w += 3;
+            }
+            _VtxWritePtr = v_out + segs;
+            _IdxWritePtr = idx_w;
+            _VtxCurrentIdx += (unsigned int)vtx_count;
+        }
+        else
+        {
+            const int idx_count = (segs - 2) * 3;
+            PrimReserve(idx_count, segs);
+            ImDrawVert* v_w = _VtxWritePtr;
+            for (int i = 0; i < segs; ++i)
+            {
+                v_w[i].pos.x = cx + cs[i] * radius;
+                v_w[i].pos.y = cy + sn[i] * radius;
+                v_w[i].uv    = uv;
+                v_w[i].col   = col;
+            }
+            const unsigned int base = _VtxCurrentIdx;
+            const ImDrawIdx v0 = (ImDrawIdx)base;
+            ImDrawIdx* idx_w = _IdxWritePtr;
+            for (int i = 2; i < segs; ++i)
+            {
+                idx_w[0] = v0;
+                idx_w[1] = (ImDrawIdx)(base + (unsigned int)(i - 1));
+                idx_w[2] = (ImDrawIdx)(base + (unsigned int)i);
+                idx_w += 3;
+            }
+            _VtxWritePtr = v_w + segs;
+            _IdxWritePtr = idx_w;
+            _VtxCurrentIdx += (unsigned int)segs;
+        }
+        return;
+    }
+
     if (num_segments <= 0 && radius <= _Data->ArcFastRadiusCutoff)
     {
         // Use arc with automatic segment count
@@ -2780,9 +2935,7 @@ void ImDrawList::AddCircleFilled(const ImVec2& center, float radius, ImU32 col, 
     else
     {
         // Explicit segment count or above cutoff (still clamp to avoid drawing insanely tessellated shapes)
-        if (num_segments <= 0)
-            num_segments = _CalcCircleAutoSegmentCount(radius);
-        num_segments = ImClamp(num_segments, 3, IM_DRAWLIST_CIRCLE_AUTO_SEGMENT_MAX);
+        num_segments = segs;
 
         // Because we are filling a closed shape we remove 1 from the count of segments/points
         const float a_max = (IM_PI * 2.0f) * ((float)num_segments - 1.0f) / (float)num_segments;
@@ -2951,6 +3104,74 @@ void ImDrawList::AddBezierQuadratic(const ImVec2& p1, const ImVec2& p2, const Im
 // [SECTION] Rhiden Option 1 Perceptual Geodesic & Glass ImDrawList Primitives
 //-----------------------------------------------------------------------------
 
+namespace ImGui
+{
+    void RhidenFillGeodesicRamp1D(ImGuiRhidenRamp* out_ramp, const ImVec4& col_a, const ImVec4& col_b, int count, float sr = -1.0f);
+    void RhidenMeshEvalUVBatch(const ImGuiRhidenMeshRequest& req, const float* us, const float* vs, int count, ImVec4* out_srgb, float time_sec = -1.0f);
+}
+
+namespace
+{
+    struct Rhiden1DGeodesicCacheSlot
+    {
+        ImU32  col_a;
+        ImU32  col_b;
+        int    count;
+        float  sr;
+        ImVec4 colors_f[49];
+    };
+
+    static Rhiden1DGeodesicCacheSlot g_rhiden1d_cache[32];
+    static unsigned int g_rhiden1d_next_slot = 0;
+
+    static const ImVec4* RhidenGetCachedGeodesicRamp1D(ImU32 col_a, ImU32 col_b, const ImVec4& ca, const ImVec4& cb, int count, int* out_count)
+    {
+        const int n = ImClamp(count, 2, 49);
+        const float sr = ImGui::GetRhidenSurround();
+        for (int i = 0; i < 32; ++i)
+        {
+            const Rhiden1DGeodesicCacheSlot& s = g_rhiden1d_cache[i];
+            if (s.count == n && s.col_a == col_a && s.col_b == col_b && ImFabs(s.sr - sr) < 1e-5f)
+            {
+                *out_count = n;
+                return s.colors_f;
+            }
+        }
+        ImGuiRhidenRamp tmp;
+        ImGui::RhidenFillGeodesicRamp1D(&tmp, ca, cb, n, sr);
+        Rhiden1DGeodesicCacheSlot& dst = g_rhiden1d_cache[g_rhiden1d_next_slot & 31u];
+        ++g_rhiden1d_next_slot;
+        dst.col_a = col_a;
+        dst.col_b = col_b;
+        dst.count = n;
+        dst.sr    = sr;
+        memcpy(dst.colors_f, tmp.ColorsF, sizeof(ImVec4) * static_cast<size_t>(n));
+        *out_count = n;
+        return dst.colors_f;
+    }
+
+    static inline ImU32 RhidenSampleColorsFU32(const ImVec4* colors_f, int count, float t, float alpha_mul)
+    {
+        if (count <= 1)
+        {
+            ImVec4 c0 = colors_f[0];
+            c0.w = ImClamp(c0.w * alpha_mul, 0.0f, 1.0f);
+            return ImGui::ColorConvertFloat4ToU32(c0);
+        }
+        const float tc = ImClamp(t, 0.0f, 1.0f) * static_cast<float>(count - 1);
+        const int i0 = static_cast<int>(tc);
+        const int i1 = (i0 + 1 < count) ? (i0 + 1) : (count - 1);
+        const float f = tc - static_cast<float>(i0);
+        const ImVec4& c0 = colors_f[i0];
+        const ImVec4& c1 = colors_f[i1];
+        return ImGui::ColorConvertFloat4ToU32(ImVec4(
+            c0.x + (c1.x - c0.x) * f,
+            c0.y + (c1.y - c0.y) * f,
+            c0.z + (c1.z - c0.z) * f,
+            ImClamp((c0.w + (c1.w - c0.w) * f) * alpha_mul, 0.0f, 1.0f)));
+    }
+}
+
 static inline ImU32 RhidenScaleAlphaU32(ImU32 col, float mul)
 {
     const int a = (int)(((col >> IM_COL32_A_SHIFT) & 0xFF) * ImClamp(mul, 0.0f, 1.0f) + 0.5f);
@@ -3097,8 +3318,22 @@ void ImDrawList::AddPolylineGeodesic(const ImVec2* points, const ImU32* cols, in
     const ImVec2 uv = _Data->TexUvWhitePixel;
 
     // Segment unit normals (clockwise outward = (dy, -dx))
-    ImVector<ImVec2> seg_n;
-    seg_n.resize(seg_count);
+    ImVec2 seg_n_stack[128];
+    ImVec2 v_n_stack[128];
+    ImVector<ImVec2> seg_n_heap;
+    ImVector<ImVec2> v_n_heap;
+    ImVec2* seg_n = seg_n_stack;
+    ImVec2* v_n   = v_n_stack;
+    if (seg_count > 128)
+    {
+        seg_n_heap.resize(seg_count);
+        seg_n = seg_n_heap.Data;
+    }
+    if (num_points > 128)
+    {
+        v_n_heap.resize(num_points);
+        v_n = v_n_heap.Data;
+    }
     for (int i = 0; i < seg_count; ++i)
     {
         const ImVec2& a = points[i];
@@ -3111,8 +3346,6 @@ void ImDrawList::AddPolylineGeodesic(const ImVec2* points, const ImU32* cols, in
     }
 
     // Per-vertex miter normals (clamped for sharp corners)
-    ImVector<ImVec2> v_n;
-    v_n.resize(num_points);
     for (int i = 0; i < num_points; ++i)
     {
         if (!closed && i == 0)
@@ -3305,11 +3538,14 @@ void ImDrawList::AddRectGeodesic(const ImVec2& p_min, const ImVec2& p_max, ImU32
     AddRectGeodesicMultiColor(p_min, p_max, col_top, col_top, col_bottom, col_bottom, rounding, thickness, flags, side_segments);
 }
 
-void ImDrawList::AddRectFilledRhidenRamp(const ImVec2& p_min, const ImVec2& p_max, const ImGuiRhidenRamp& ramp, bool vertical, float t_min, float t_max, float rounding, ImDrawFlags flags, int subdivisions, float alpha_mul)
+static void RhidenAddRectFilledRampColorsF(
+    ImDrawList* dl, const ImVec2& p_min, const ImVec2& p_max,
+    const ImVec4* colors_f, int ramp_count, bool vertical, float t_min, float t_max,
+    float rounding, ImDrawFlags flags, int subdivisions, float alpha_mul)
 {
     const float w = p_max.x - p_min.x;
     const float h = p_max.y - p_min.y;
-    if (w <= 0.0f || h <= 0.0f || ramp.Count <= 0 || alpha_mul <= (1.0f / 255.0f))
+    if (w <= 0.0f || h <= 0.0f || !colors_f || ramp_count <= 0 || alpha_mul <= (1.0f / 255.0f))
         return;
 
     if ((flags & ImDrawFlags_RoundMask_) == 0)
@@ -3323,11 +3559,12 @@ void ImDrawList::AddRectFilledRhidenRamp(const ImVec2& p_min, const ImVec2& p_ma
 
     const int n_body = ImClamp(subdivisions, 2, 128);
     const int n_cap  = (r > 0.5f) ? 14 : 0;
-    const float aa = ((flags | Flags) & ImDrawFlags_AAFill) ? (_FringeScale * 0.75f) : 0.0f;
-    const ImVec2 uv = _Data->TexUvWhitePixel;
+    const float aa = ((flags | dl->Flags) & ImDrawFlags_AAFill) ? (dl->_FringeScale * 0.75f) : 0.0f;
+    const ImVec2 uv = dl->_Data->TexUvWhitePixel;
 
-    // Build monotonically sorted slice coordinates along the ramp axis
-    ImVector<float> coords;
+    // Build monotonically sorted slice coordinates along the ramp axis (zero heap alloc; max = 15 + 127 + 15 = 157)
+    float coords[164];
+    int n_sl = 0;
     const float c_lo = vertical ? p_min.y : p_min.x;
     const float c_hi = vertical ? p_max.y : p_max.x;
     const float r_start = vertical ? ImMax(r_tl, r_tr) : ImMax(r_tl, r_bl);
@@ -3337,8 +3574,8 @@ void ImDrawList::AddRectFilledRhidenRamp(const ImVec2& p_min, const ImVec2& p_ma
 
     auto push_coord = [&](float val)
     {
-        if (coords.Size == 0 || val > coords.back() + 1e-4f)
-            coords.push_back(val);
+        if (n_sl < 164 && (n_sl == 0 || val > coords[n_sl - 1] + 1e-4f))
+            coords[n_sl++] = val;
     };
     if (r_start > 0.5f && n_cap > 0)
     {
@@ -3369,22 +3606,21 @@ void ImDrawList::AddRectFilledRhidenRamp(const ImVec2& p_min, const ImVec2& p_ma
     {
         push_coord(c_hi);
     }
-    if (coords.Size < 2)
+    if (n_sl < 2)
         return;
 
-    const int n_sl = coords.Size;
-    const float span = ImMax(c_hi - c_lo, 1e-6f);
+    const float inv_span = 1.0f / ImMax(c_hi - c_lo, 1e-6f);
     if (aa > 0.0f)
     {
         // 4 vertices per slice: left_aa, left_core, right_core, right_aa
-        PrimReserve((n_sl - 1) * 18, n_sl * 4);
-        const ImDrawIdx base = (ImDrawIdx)_VtxCurrentIdx;
+        dl->PrimReserve((n_sl - 1) * 18, n_sl * 4);
+        const ImDrawIdx base = (ImDrawIdx)dl->_VtxCurrentIdx;
+        ImDrawVert* v_w = dl->_VtxWritePtr;
         for (int i = 0; i < n_sl; ++i)
         {
             const float pos = coords[i];
-            const float u = ImClamp((pos - c_lo) / span, 0.0f, 1.0f);
-            const float t_val = t_min + (t_max - t_min) * u;
-            const ImU32 col = ramp.Sample(t_val, alpha_mul);
+            const float u = ImClamp((pos - c_lo) * inv_span, 0.0f, 1.0f);
+            const ImU32 col = RhidenSampleColorsFU32(colors_f, ramp_count, t_min + (t_max - t_min) * u, alpha_mul);
             const ImU32 ctr = col & ~IM_COL32_A_MASK;
             if (vertical)
             {
@@ -3392,64 +3628,85 @@ void ImDrawList::AddRectFilledRhidenRamp(const ImVec2& p_min, const ImVec2& p_ma
                 RhidenRoundedRectChordX(p_min, p_max, r_tl, r_tr, r_br, r_bl, pos, x0, x1);
                 const float half_w = 0.5f * (x1 - x0);
                 const float inset = ImMin(aa * 0.5f, half_w);
-                IM_APPEND_VTX(x0 - aa * 0.5f, pos, uv, ctr);
-                IM_APPEND_VTX(x0 + inset,     pos, uv, col);
-                IM_APPEND_VTX(x1 - inset,     pos, uv, col);
-                IM_APPEND_VTX(x1 + aa * 0.5f, pos, uv, ctr);
+                v_w[0].pos.x = x0 - aa * 0.5f; v_w[0].pos.y = pos; v_w[0].uv = uv; v_w[0].col = ctr;
+                v_w[1].pos.x = x0 + inset;     v_w[1].pos.y = pos; v_w[1].uv = uv; v_w[1].col = col;
+                v_w[2].pos.x = x1 - inset;     v_w[2].pos.y = pos; v_w[2].uv = uv; v_w[2].col = col;
+                v_w[3].pos.x = x1 + aa * 0.5f; v_w[3].pos.y = pos; v_w[3].uv = uv; v_w[3].col = ctr;
             }
             else
             {
-                // Transpose coordinates for horizontal ramp
                 float y0, y1;
                 RhidenRoundedRectChordX(ImVec2(p_min.y, p_min.x), ImVec2(p_max.y, p_max.x), r_tl, r_bl, r_br, r_tr, pos, y0, y1);
                 const float half_h = 0.5f * (y1 - y0);
                 const float inset = ImMin(aa * 0.5f, half_h);
-                IM_APPEND_VTX(pos, y0 - aa * 0.5f, uv, ctr);
-                IM_APPEND_VTX(pos, y0 + inset,     uv, col);
-                IM_APPEND_VTX(pos, y1 - inset,     uv, col);
-                IM_APPEND_VTX(pos, y1 + aa * 0.5f, uv, ctr);
+                v_w[0].pos.x = pos; v_w[0].pos.y = y0 - aa * 0.5f; v_w[0].uv = uv; v_w[0].col = ctr;
+                v_w[1].pos.x = pos; v_w[1].pos.y = y0 + inset;     v_w[1].uv = uv; v_w[1].col = col;
+                v_w[2].pos.x = pos; v_w[2].pos.y = y1 - inset;     v_w[2].uv = uv; v_w[2].col = col;
+                v_w[3].pos.x = pos; v_w[3].pos.y = y1 + aa * 0.5f; v_w[3].uv = uv; v_w[3].col = ctr;
             }
+            v_w += 4;
         }
+        dl->_VtxWritePtr = v_w;
+        dl->_VtxCurrentIdx += (unsigned int)(n_sl * 4);
+        ImDrawIdx* idx_w = dl->_IdxWritePtr;
         for (int i = 0; i < n_sl - 1; ++i)
         {
             const ImDrawIdx a0 = (ImDrawIdx)(base + i * 4);
             const ImDrawIdx a1 = (ImDrawIdx)(base + (i + 1) * 4);
-            IM_APPEND_TRI(a0 + 0, a0 + 1, a1 + 1); IM_APPEND_TRI(a0 + 0, a1 + 1, a1 + 0);
-            IM_APPEND_TRI(a0 + 1, a0 + 2, a1 + 2); IM_APPEND_TRI(a0 + 1, a1 + 2, a1 + 1);
-            IM_APPEND_TRI(a0 + 2, a0 + 3, a1 + 3); IM_APPEND_TRI(a0 + 2, a1 + 3, a1 + 2);
+            idx_w[0]  = (ImDrawIdx)(a0 + 0); idx_w[1]  = (ImDrawIdx)(a0 + 1); idx_w[2]  = (ImDrawIdx)(a1 + 1);
+            idx_w[3]  = (ImDrawIdx)(a0 + 0); idx_w[4]  = (ImDrawIdx)(a1 + 1); idx_w[5]  = (ImDrawIdx)(a1 + 0);
+            idx_w[6]  = (ImDrawIdx)(a0 + 1); idx_w[7]  = (ImDrawIdx)(a0 + 2); idx_w[8]  = (ImDrawIdx)(a1 + 2);
+            idx_w[9]  = (ImDrawIdx)(a0 + 1); idx_w[10] = (ImDrawIdx)(a1 + 2); idx_w[11] = (ImDrawIdx)(a1 + 1);
+            idx_w[12] = (ImDrawIdx)(a0 + 2); idx_w[13] = (ImDrawIdx)(a0 + 3); idx_w[14] = (ImDrawIdx)(a1 + 3);
+            idx_w[15] = (ImDrawIdx)(a0 + 2); idx_w[16] = (ImDrawIdx)(a1 + 3); idx_w[17] = (ImDrawIdx)(a1 + 2);
+            idx_w += 18;
         }
+        dl->_IdxWritePtr = idx_w;
     }
     else
     {
-        PrimReserve((n_sl - 1) * 6, n_sl * 2);
-        const ImDrawIdx base = (ImDrawIdx)_VtxCurrentIdx;
+        dl->PrimReserve((n_sl - 1) * 6, n_sl * 2);
+        const ImDrawIdx base = (ImDrawIdx)dl->_VtxCurrentIdx;
+        ImDrawVert* v_w = dl->_VtxWritePtr;
         for (int i = 0; i < n_sl; ++i)
         {
             const float pos = coords[i];
-            const float u = ImClamp((pos - c_lo) / span, 0.0f, 1.0f);
-            const ImU32 col = ramp.Sample(t_min + (t_max - t_min) * u, alpha_mul);
+            const float u = ImClamp((pos - c_lo) * inv_span, 0.0f, 1.0f);
+            const ImU32 col = RhidenSampleColorsFU32(colors_f, ramp_count, t_min + (t_max - t_min) * u, alpha_mul);
             if (vertical)
             {
                 float x0, x1;
                 RhidenRoundedRectChordX(p_min, p_max, r_tl, r_tr, r_br, r_bl, pos, x0, x1);
-                IM_APPEND_VTX(x0, pos, uv, col);
-                IM_APPEND_VTX(x1, pos, uv, col);
+                v_w[0].pos.x = x0; v_w[0].pos.y = pos; v_w[0].uv = uv; v_w[0].col = col;
+                v_w[1].pos.x = x1; v_w[1].pos.y = pos; v_w[1].uv = uv; v_w[1].col = col;
             }
             else
             {
                 float y0, y1;
                 RhidenRoundedRectChordX(ImVec2(p_min.y, p_min.x), ImVec2(p_max.y, p_max.x), r_tl, r_bl, r_br, r_tr, pos, y0, y1);
-                IM_APPEND_VTX(pos, y0, uv, col);
-                IM_APPEND_VTX(pos, y1, uv, col);
+                v_w[0].pos.x = pos; v_w[0].pos.y = y0; v_w[0].uv = uv; v_w[0].col = col;
+                v_w[1].pos.x = pos; v_w[1].pos.y = y1; v_w[1].uv = uv; v_w[1].col = col;
             }
+            v_w += 2;
         }
+        dl->_VtxWritePtr = v_w;
+        dl->_VtxCurrentIdx += (unsigned int)(n_sl * 2);
+        ImDrawIdx* idx_w = dl->_IdxWritePtr;
         for (int i = 0; i < n_sl - 1; ++i)
         {
             const ImDrawIdx a0 = (ImDrawIdx)(base + i * 2);
             const ImDrawIdx a1 = (ImDrawIdx)(base + (i + 1) * 2);
-            IM_APPEND_TRI(a0 + 0, a0 + 1, a1 + 1); IM_APPEND_TRI(a0 + 0, a1 + 1, a1 + 0);
+            idx_w[0] = (ImDrawIdx)(a0 + 0); idx_w[1] = (ImDrawIdx)(a0 + 1); idx_w[2] = (ImDrawIdx)(a1 + 1);
+            idx_w[3] = (ImDrawIdx)(a0 + 0); idx_w[4] = (ImDrawIdx)(a1 + 1); idx_w[5] = (ImDrawIdx)(a1 + 0);
+            idx_w += 6;
         }
+        dl->_IdxWritePtr = idx_w;
     }
+}
+
+void ImDrawList::AddRectFilledRhidenRamp(const ImVec2& p_min, const ImVec2& p_max, const ImGuiRhidenRamp& ramp, bool vertical, float t_min, float t_max, float rounding, ImDrawFlags flags, int subdivisions, float alpha_mul)
+{
+    RhidenAddRectFilledRampColorsF(this, p_min, p_max, ramp.ColorsF, ramp.Count, vertical, t_min, t_max, rounding, flags, subdivisions, alpha_mul);
 }
 
 void ImDrawList::AddRectFilledGeodesic(const ImVec2& p_min, const ImVec2& p_max, ImU32 col_tl, ImU32 col_tr, ImU32 col_br, ImU32 col_bl, float rounding, ImDrawFlags flags, int subdivisions)
@@ -3469,29 +3726,19 @@ void ImDrawList::AddRectFilledGeodesic(const ImVec2& p_min, const ImVec2& p_max,
     const ImVec4 cbl = ImGui::ColorConvertU32ToFloat4(col_bl);
     const int n_sub = ImClamp(subdivisions, 2, 48);
 
-    // Fast 1-D vertical / horizontal geodesic ramp path (with exact rounded caps + AA!)
+    // Fast 1-D vertical / horizontal geodesic ramp path (zero-copy cache pointer, exact rounded caps + AA)
     if (col_tl == col_tr && col_bl == col_br)
     {
-        ImGuiRhidenRamp tmp;
-        tmp.Count = ImClamp(n_sub + 1, 2, ImGuiRhidenRamp::kMaxStops);
-        for (int i = 0; i < tmp.Count; ++i)
-        {
-            tmp.ColorsF[i] = ImGui::ColorRhidenGeodesicLerp(ctl, cbl, (float)i / (float)(tmp.Count - 1));
-            tmp.Colors[i]  = ImGui::ColorConvertFloat4ToU32(tmp.ColorsF[i]);
-        }
-        AddRectFilledRhidenRamp(p_min, p_max, tmp, true, 0.0f, 1.0f, rounding, flags, n_sub, 1.0f);
+        int ramp_cnt = 0;
+        const ImVec4* colors_f = RhidenGetCachedGeodesicRamp1D(col_tl, col_bl, ctl, cbl, n_sub + 1, &ramp_cnt);
+        RhidenAddRectFilledRampColorsF(this, p_min, p_max, colors_f, ramp_cnt, true, 0.0f, 1.0f, rounding, flags, n_sub, 1.0f);
         return;
     }
     if (col_tl == col_bl && col_tr == col_br)
     {
-        ImGuiRhidenRamp tmp;
-        tmp.Count = ImClamp(n_sub + 1, 2, ImGuiRhidenRamp::kMaxStops);
-        for (int i = 0; i < tmp.Count; ++i)
-        {
-            tmp.ColorsF[i] = ImGui::ColorRhidenGeodesicLerp(ctl, ctr, (float)i / (float)(tmp.Count - 1));
-            tmp.Colors[i]  = ImGui::ColorConvertFloat4ToU32(tmp.ColorsF[i]);
-        }
-        AddRectFilledRhidenRamp(p_min, p_max, tmp, false, 0.0f, 1.0f, rounding, flags, n_sub, 1.0f);
+        int ramp_cnt = 0;
+        const ImVec4* colors_f = RhidenGetCachedGeodesicRamp1D(col_tl, col_tr, ctl, ctr, n_sub + 1, &ramp_cnt);
+        RhidenAddRectFilledRampColorsF(this, p_min, p_max, colors_f, ramp_cnt, false, 0.0f, 1.0f, rounding, flags, n_sub, 1.0f);
         return;
     }
 
@@ -3744,37 +3991,58 @@ void ImDrawList::AddRhidenMeshGradient(const ImVec2& p_min, const ImVec2& p_max,
     PrimReserve(nx * ny * 6, (nx + 1) * (ny + 1));
     const ImDrawIdx base = (ImDrawIdx)_VtxCurrentIdx;
     const float inv_w = 1.0f / w;
+    const float inv_nx = 1.0f / (float)nx;
+    const float inv_ny = 1.0f / (float)ny;
     const float uv_dx = req.UvMax.x - req.UvMin.x;
     const float uv_dy = req.UvMax.y - req.UvMin.y;
+    float row_x[65], row_u[65], row_v[65];
+    ImVec4 row_col[65];
+    ImDrawVert* v_w = _VtxWritePtr;
     for (int iy = 0; iy <= ny; ++iy)
     {
-        const float fy = (float)iy / (float)ny;
+        const float fy = (float)iy * inv_ny;
         const float y = p_min.y + h * fy;
         const float v_eval = req.UvMin.y + uv_dy * fy;
         float x0, x1;
         RhidenRoundedRectChordX(p_min, p_max, r_tl, r_tr, r_br, r_bl, y, x0, x1);
+        const float dx_row = (x1 - x0) * inv_nx;
         for (int ix = 0; ix <= nx; ++ix)
         {
-            const float fx = (float)ix / (float)nx;
-            const float x = x0 + (x1 - x0) * fx;
+            const float x = x0 + dx_row * (float)ix;
             const float u_glob = ImClamp((x - p_min.x) * inv_w, 0.0f, 1.0f);
-            const float u_eval = req.UvMin.x + uv_dx * u_glob;
-            const ImU32 col = ImGui::ColorConvertFloat4ToU32(ImGui::RhidenMeshEvalUV(req, u_eval, v_eval));
-            IM_APPEND_VTX(x, y, uv, col);
+            row_x[ix] = x;
+            row_u[ix] = req.UvMin.x + uv_dx * u_glob;
+            row_v[ix] = v_eval;
+        }
+        ImGui::RhidenMeshEvalUVBatch(req, row_u, row_v, nx + 1, row_col);
+        for (int ix = 0; ix <= nx; ++ix)
+        {
+            v_w->pos.x = row_x[ix];
+            v_w->pos.y = y;
+            v_w->uv    = uv;
+            v_w->col   = ImGui::ColorConvertFloat4ToU32(row_col[ix]);
+            ++v_w;
         }
     }
+    _VtxWritePtr = v_w;
+    _VtxCurrentIdx += (unsigned int)((nx + 1) * (ny + 1));
+    ImDrawIdx* idx_w = _IdxWritePtr;
     for (int iy = 0; iy < ny; ++iy)
     {
+        const ImDrawIdx row0 = (ImDrawIdx)(base + iy * (nx + 1));
+        const ImDrawIdx row1 = (ImDrawIdx)(row0 + (nx + 1));
         for (int ix = 0; ix < nx; ++ix)
         {
-            const ImDrawIdx i00 = (ImDrawIdx)(base + iy * (nx + 1) + ix);
+            const ImDrawIdx i00 = (ImDrawIdx)(row0 + ix);
             const ImDrawIdx i10 = (ImDrawIdx)(i00 + 1);
-            const ImDrawIdx i01 = (ImDrawIdx)(i00 + (nx + 1));
+            const ImDrawIdx i01 = (ImDrawIdx)(row1 + ix);
             const ImDrawIdx i11 = (ImDrawIdx)(i01 + 1);
-            IM_APPEND_TRI(i00, i10, i11);
-            IM_APPEND_TRI(i00, i11, i01);
+            idx_w[0] = i00; idx_w[1] = i10; idx_w[2] = i11;
+            idx_w[3] = i00; idx_w[4] = i11; idx_w[5] = i01;
+            idx_w += 6;
         }
     }
+    _IdxWritePtr = idx_w;
 }
 
 void ImDrawList::AddText(ImFont* font, float font_size, const ImVec2& pos, ImU32 col, const char* text_begin, const char* text_end, float wrap_width, const ImVec4* cpu_fine_clip_rect)
@@ -3793,15 +4061,18 @@ void ImDrawList::AddText(ImFont* font, float font_size, const ImVec2& pos, ImU32
     if (font_size == 0.0f)
         font_size = _Data->FontSize;
 
-    ImVec4 clip_rect = _CmdHeader.ClipRect;
-    if (cpu_fine_clip_rect)
+    if (cpu_fine_clip_rect == NULL) IM_LIKELY
     {
-        clip_rect.x = ImMax(clip_rect.x, cpu_fine_clip_rect->x);
-        clip_rect.y = ImMax(clip_rect.y, cpu_fine_clip_rect->y);
-        clip_rect.z = ImMin(clip_rect.z, cpu_fine_clip_rect->z);
-        clip_rect.w = ImMin(clip_rect.w, cpu_fine_clip_rect->w);
+        font->RenderText(this, font_size, pos, col, _CmdHeader.ClipRect, text_begin, text_end, wrap_width, ImDrawTextFlags_None);
+        return;
     }
-    font->RenderText(this, font_size, pos, col, clip_rect, text_begin, text_end, wrap_width, (cpu_fine_clip_rect != NULL) ? ImDrawTextFlags_CpuFineClip : ImDrawTextFlags_None);
+
+    ImVec4 clip_rect = _CmdHeader.ClipRect;
+    clip_rect.x = ImMax(clip_rect.x, cpu_fine_clip_rect->x);
+    clip_rect.y = ImMax(clip_rect.y, cpu_fine_clip_rect->y);
+    clip_rect.z = ImMin(clip_rect.z, cpu_fine_clip_rect->z);
+    clip_rect.w = ImMin(clip_rect.w, cpu_fine_clip_rect->w);
+    font->RenderText(this, font_size, pos, col, clip_rect, text_begin, text_end, wrap_width, ImDrawTextFlags_CpuFineClip);
 }
 
 void ImDrawList::AddText(const ImVec2& pos, ImU32 col, const char* text_begin, const char* text_end)
@@ -6271,10 +6542,47 @@ ImFontBaked* ImFontAtlasBakedGetClosestMatch(ImFontAtlas* atlas, ImFont* font, f
     return NULL;
 }
 
+namespace
+{
+    // 8-slot plain .bss POD cache for ImFont::GetFontBaked() (eliminates BakedMap hash+binary-search thrash when alternating 4-5 font sizes/frame)
+    struct FontBakedFastSlot
+    {
+        ImFont*      font;
+        ImFontAtlas* atlas;
+        int          frame_count;
+        float        size;
+        float        density;
+        ImFontBaked* baked;
+    };
+
+    struct FontBakedFastCachePod
+    {
+        FontBakedFastSlot slots[8];
+        int               next;
+    };
+
+    FontBakedFastCachePod g_FontBakedFastCache; // plain .bss POD
+
+    static void FontBakedFastCacheInvalidate(const ImFont* font, const ImFontBaked* baked)
+    {
+        for (int i = 0; i < 8; ++i)
+        {
+            if ((font && g_FontBakedFastCache.slots[i].font == font) ||
+                (baked && g_FontBakedFastCache.slots[i].baked == baked))
+            {
+                g_FontBakedFastCache.slots[i].font = NULL;
+                g_FontBakedFastCache.slots[i].baked = NULL;
+            }
+        }
+    }
+}
+
 void ImFontAtlasBakedDiscard(ImFontAtlas* atlas, ImFont* font, ImFontBaked* baked)
 {
     ImFontAtlasBuilder* builder = atlas->Builder;
     IMGUI_DEBUG_LOG_FONT("[font] Discard baked %.2f for \"%s\"\n", baked->Size, font->GetDebugName());
+
+    FontBakedFastCacheInvalidate(NULL, baked);
 
     for (ImFontGlyph& glyph : baked->Glyphs)
         if (glyph.PackId != ImFontAtlasRectId_Invalid)
@@ -7586,6 +7894,7 @@ ImFont::~ImFont()
 
 void ImFont::ClearOutputData()
 {
+    FontBakedFastCacheInvalidate(this, NULL);
     if (ImFontAtlas* atlas = OwnerAtlas)
         ImFontAtlasFontDiscardBakes(atlas, this, 0);
     //FallbackChar = EllipsisChar = 0;
@@ -7791,23 +8100,45 @@ ImGuiID ImFontAtlasBakedGetId(ImGuiID font_id, float baked_size, float rasterize
 ImFontBaked* ImFont::GetFontBaked(float size, float density)
 {
     ImFontBaked* baked = LastBaked;
+    const float eff_density = (density < 0.0f) ? CurrentRasterizerDensity : density;
+    if (baked && baked->Size == size && baked->RasterizerDensity == eff_density) IM_LIKELY
+        return baked;
 
     // Round font size
     // - ImGui::PushFont() will already round, but other paths calling GetFontBaked() directly also needs it (e.g. ImFontAtlasBuildPreloadAllGlyphRanges)
     size = ImGui::GetRoundedFontSize(size);
-
-    if (density < 0.0f)
-        density = CurrentRasterizerDensity;
+    density = eff_density;
     if (baked && baked->Size == size && baked->RasterizerDensity == density)
         return baked;
 
     ImFontAtlas* atlas = OwnerAtlas;
     ImFontAtlasBuilder* builder = atlas->Builder;
+    const int frame_count = builder->FrameCount;
+    for (int i = 0; i < 8; ++i)
+    {
+        const FontBakedFastSlot& s = g_FontBakedFastCache.slots[i];
+        if (s.font == this && s.atlas == atlas && s.frame_count == frame_count && s.size == size && s.density == density && s.baked != NULL)
+        {
+            baked = s.baked;
+            baked->LastUsedFrame = frame_count;
+            LastBaked = baked;
+            return baked;
+        }
+    }
+
     baked = ImFontAtlasBakedGetOrAdd(atlas, this, size, density);
     if (baked == NULL)
         return NULL;
-    baked->LastUsedFrame = builder->FrameCount;
+    baked->LastUsedFrame = frame_count;
     LastBaked = baked;
+    FontBakedFastSlot& dst = g_FontBakedFastCache.slots[g_FontBakedFastCache.next & 7];
+    g_FontBakedFastCache.next = (g_FontBakedFastCache.next + 1) & 7;
+    dst.font        = this;
+    dst.atlas       = atlas;
+    dst.frame_count = frame_count;
+    dst.size        = size;
+    dst.density     = density;
+    dst.baked       = baked;
     return baked;
 }
 
@@ -8031,6 +8362,66 @@ const char* ImFont::CalcWordWrapPosition(float size, const char* text, const cha
 
 ImVec2 ImFontCalcTextSizeEx(ImFont* font, float size, float max_width, float wrap_width, const char* text_begin, const char* text_end_display, const char* text_end, const char** out_remaining, ImVec2* out_offset, ImDrawTextFlags flags)
 {
+    // Single-pass ASCII fast path: avoids ImStrlen() and per-character scale multiply for standard unwrapped CalcTextSize() calls
+    if (wrap_width <= 0.0f && max_width >= 1e30f && out_remaining == NULL && out_offset == NULL && flags == 0)
+    {
+        ImFontBaked* baked = font->GetFontBaked(size);
+        const float line_height = size;
+        const float scale = line_height / baked->Size;
+        const float* adv_data = baked->IndexAdvanceX.Data;
+        unsigned int adv_size = (unsigned int)baked->IndexAdvanceX.Size;
+        const char* s = text_begin;
+        const char* end_disp = text_end_display ? text_end_display : text_end;
+        float raw_max_w = 0.0f;
+        float raw_line_w = 0.0f;
+        float total_h = 0.0f;
+        while (end_disp ? (s < end_disp) : (*s != 0))
+        {
+            unsigned int c = (unsigned char)*s;
+            if (c < 0x80) IM_LIKELY
+            {
+                s += 1;
+                if (c < 32)
+                {
+                    if (c == '\n')
+                    {
+                        if (raw_max_w < raw_line_w)
+                            raw_max_w = raw_line_w;
+                        total_h += line_height;
+                        raw_line_w = 0.0f;
+                        continue;
+                    }
+                    if (c == '\r')
+                        continue;
+                }
+            }
+            else
+            {
+                if (!text_end)
+                {
+                    text_end = s + ImStrlen(s);
+                    if (!end_disp)
+                        end_disp = text_end;
+                }
+                s += ImTextCharFromUtf8(&c, s, text_end);
+            }
+            float cw = (c < adv_size) ? adv_data[c] : -1.0f;
+            if (cw < 0.0f) IM_UNLIKELY
+            {
+                cw = BuildLoadGlyphGetAdvanceOrFallback(baked, c);
+                adv_data = baked->IndexAdvanceX.Data;
+                adv_size = (unsigned int)baked->IndexAdvanceX.Size;
+            }
+            raw_line_w += cw;
+        }
+        if (raw_max_w < raw_line_w)
+            raw_max_w = raw_line_w;
+        const float out_w = (scale == 1.0f) ? raw_max_w : (raw_max_w * scale);
+        if (raw_line_w > 0.0f || total_h == 0.0f)
+            total_h += line_height;
+        return ImVec2(out_w, total_h);
+    }
+
     if (!text_end)
         text_end = text_begin + ImStrlen(text_begin); // FIXME-OPT: Need to avoid this.
     if (!text_end_display)
@@ -8186,15 +8577,202 @@ begin:
         y = IM_TRUNC(y);
     }
 
-    if (!text_end)
-        text_end = text_begin + ImStrlen(text_begin); // ImGui:: functions generally already provides a valid text_end, so this is merely to handle direct calls.
-
     const float line_height = size;
-    ImFontBaked* baked = GetFontBaked(size);
+    ImFontBaked* baked = LastBaked;
+    if (!baked || baked->Size != size || baked->RasterizerDensity != CurrentRasterizerDensity)
+        baked = GetFontBaked(size);
 
-    const float scale = size / baked->Size;
+    const bool unit_scale = (size == baked->Size);
+    const float scale = unit_scale ? 1.0f : (size / baked->Size);
     const float origin_x = x;
     const bool word_wrap_enabled = (wrap_width > 0.0f);
+    const bool cpu_fine_clip = (flags & ImDrawTextFlags_CpuFineClip) != 0;
+
+    // Ultra-fast single-line printable-ASCII fast path:
+    // Combines length scan + direct IndexLookup/Glyphs resolution + visibility/clip filtering in one pass,
+    // reserves exact vertex/index counts once (zero over-reserve / zero shrink), and emits quads branchlessly with SSE2.
+    if (!word_wrap_enabled && !cpu_fine_clip && unit_scale && (y + line_height >= clip_rect.y) && baked->IndexLookup.Size >= 128) IM_LIKELY
+    {
+        constexpr int kFastAsciiMax = 256;
+        const ImU16* const idx_lookup   = baked->IndexLookup.Data;
+        const ImFontGlyph* const glyphs = baked->Glyphs.Data;
+        const unsigned int glyph_count  = (unsigned int)baked->Glyphs.Size;
+        const float clip_x = clip_rect.x;
+        const float clip_z = clip_rect.z;
+
+        const ImFontGlyph* vis_glyphs[kFastAsciiMax];
+        float vis_x[kFastAsciiMax];
+        int n_vis = 0;
+        bool fast_ok = true;
+        float cur_x = x;
+
+        if (text_end == NULL)
+        {
+            const char* p = text_begin;
+            const char* const p_limit = text_begin + kFastAsciiMax;
+            for (; p < p_limit; ++p)
+            {
+                const unsigned char ch = (unsigned char)*p;
+                if (ch == 0)
+                    break;
+                if ((unsigned int)(ch - 32u) >= 95u)
+                {
+                    fast_ok = false;
+                    break;
+                }
+                const unsigned int gi = (unsigned int)idx_lookup[ch];
+                if (gi >= glyph_count)
+                {
+                    fast_ok = false;
+                    break;
+                }
+                const ImFontGlyph* const g = glyphs + gi;
+                if (g->Visible)
+                {
+                    if (g->Colored)
+                    {
+                        fast_ok = false;
+                        break;
+                    }
+                    if (cur_x + g->X0 <= clip_z && cur_x + g->X1 >= clip_x)
+                    {
+                        vis_glyphs[n_vis] = g;
+                        vis_x[n_vis] = cur_x;
+                        ++n_vis;
+                    }
+                }
+                cur_x += g->AdvanceX;
+            }
+            if (fast_ok && p == p_limit && *p != 0)
+                fast_ok = false;
+        }
+        else
+        {
+            const ptrdiff_t len = text_end - text_begin;
+            if (len <= 0)
+                return;
+            if (len > kFastAsciiMax)
+            {
+                fast_ok = false;
+            }
+            else
+            {
+                for (const char* p = text_begin; p < text_end; ++p)
+                {
+                    const unsigned char ch = (unsigned char)*p;
+                    if ((unsigned int)(ch - 32u) >= 95u)
+                    {
+                        fast_ok = false;
+                        break;
+                    }
+                    const unsigned int gi = (unsigned int)idx_lookup[ch];
+                    if (gi >= glyph_count)
+                    {
+                        fast_ok = false;
+                        break;
+                    }
+                    const ImFontGlyph* const g = glyphs + gi;
+                    if (g->Visible)
+                    {
+                        if (g->Colored)
+                        {
+                            fast_ok = false;
+                            break;
+                        }
+                        if (cur_x + g->X0 <= clip_z && cur_x + g->X1 >= clip_x)
+                        {
+                            vis_glyphs[n_vis] = g;
+                            vis_x[n_vis] = cur_x;
+                            ++n_vis;
+                        }
+                    }
+                    cur_x += g->AdvanceX;
+                }
+            }
+        }
+
+        if (fast_ok) IM_LIKELY
+        {
+            if (n_vis == 0)
+                return;
+            const int vtx_count = n_vis * 4;
+            const int idx_count = n_vis * 6;
+            const int vtx_old = draw_list->VtxBuffer.Size;
+            const int idx_old = draw_list->IdxBuffer.Size;
+            ImDrawVert* vtx_write;
+            ImDrawIdx*  idx_write;
+            if (vtx_old + vtx_count <= draw_list->VtxBuffer.Capacity &&
+                idx_old + idx_count <= draw_list->IdxBuffer.Capacity &&
+                !(sizeof(ImDrawIdx) == 2 && (draw_list->_VtxCurrentIdx + (unsigned int)vtx_count >= (1u << 16)) && (draw_list->Flags & ImDrawFlags_UseVtxOffset))) IM_LIKELY
+            {
+                draw_list->CmdBuffer.Data[draw_list->CmdBuffer.Size - 1].ElemCount += idx_count;
+                draw_list->VtxBuffer.Size = vtx_old + vtx_count;
+                draw_list->IdxBuffer.Size = idx_old + idx_count;
+                vtx_write = draw_list->VtxBuffer.Data + vtx_old;
+                idx_write = draw_list->IdxBuffer.Data + idx_old;
+            }
+            else
+            {
+                draw_list->PrimReserve(idx_count, vtx_count);
+                vtx_write = draw_list->_VtxWritePtr;
+                idx_write = draw_list->_IdxWritePtr;
+            }
+            unsigned int vtx_index = draw_list->_VtxCurrentIdx;
+            for (int i = 0; i < n_vis; ++i)
+            {
+                const ImFontGlyph* const g = vis_glyphs[i];
+                const float gx = vis_x[i];
+#if IMGUI_DRAW_X64_SSE2 && !defined(IMGUI_OVERRIDE_DRAWVERT_STRUCT_LAYOUT)
+                const __m128 xy = _mm_add_ps(_mm_loadu_ps(&g->X0), _mm_set_ps(y, gx, y, gx));
+                const __m128 uv = _mm_loadu_ps(&g->U0);
+                _mm_storeu_ps(&vtx_write[0].pos.x, _mm_movelh_ps(xy, uv));
+                vtx_write[0].col = col;
+                _mm_storeu_ps(&vtx_write[1].pos.x, _mm_shuffle_ps(xy, uv, _MM_SHUFFLE(1, 2, 1, 2)));
+                vtx_write[1].col = col;
+                _mm_storeu_ps(&vtx_write[2].pos.x, _mm_movehl_ps(uv, xy));
+                vtx_write[2].col = col;
+                _mm_storeu_ps(&vtx_write[3].pos.x, _mm_shuffle_ps(xy, uv, _MM_SHUFFLE(3, 0, 3, 0)));
+                vtx_write[3].col = col;
+                if (sizeof(ImDrawIdx) == 2)
+                {
+                    const ImU64 i0 = (ImU64)(ImU16)(vtx_index);
+                    const ImU64 i1 = (ImU64)(ImU16)(vtx_index + 1);
+                    const ImU64 i2 = (ImU64)(ImU16)(vtx_index + 2);
+                    const ImU64 i3 = (ImU64)(ImU16)(vtx_index + 3);
+                    const ImU64 idx03 = i0 | (i1 << 16) | (i2 << 32) | (i0 << 48);
+                    const ImU32 idx45 = (ImU32)i2 | ((ImU32)i3 << 16);
+                    memcpy(idx_write, &idx03, 8);
+                    memcpy((char*)idx_write + 8, &idx45, 4);
+                }
+                else
+                {
+                    idx_write[0] = (ImDrawIdx)(vtx_index);     idx_write[1] = (ImDrawIdx)(vtx_index + 1); idx_write[2] = (ImDrawIdx)(vtx_index + 2);
+                    idx_write[3] = (ImDrawIdx)(vtx_index);     idx_write[4] = (ImDrawIdx)(vtx_index + 2); idx_write[5] = (ImDrawIdx)(vtx_index + 3);
+                }
+#else
+                const float x1 = gx + g->X0, x2 = gx + g->X1;
+                const float y1 = y  + g->Y0, y2 = y  + g->Y1;
+                const float u1 = g->U0, v1 = g->V0, u2 = g->U1, v2 = g->V1;
+                vtx_write[0].pos.x = x1; vtx_write[0].pos.y = y1; vtx_write[0].col = col; vtx_write[0].uv.x = u1; vtx_write[0].uv.y = v1;
+                vtx_write[1].pos.x = x2; vtx_write[1].pos.y = y1; vtx_write[1].col = col; vtx_write[1].uv.x = u2; vtx_write[1].uv.y = v1;
+                vtx_write[2].pos.x = x2; vtx_write[2].pos.y = y2; vtx_write[2].col = col; vtx_write[2].uv.x = u2; vtx_write[2].uv.y = v2;
+                vtx_write[3].pos.x = x1; vtx_write[3].pos.y = y2; vtx_write[3].col = col; vtx_write[3].uv.x = u1; vtx_write[3].uv.y = v2;
+                idx_write[0] = (ImDrawIdx)(vtx_index);     idx_write[1] = (ImDrawIdx)(vtx_index + 1); idx_write[2] = (ImDrawIdx)(vtx_index + 2);
+                idx_write[3] = (ImDrawIdx)(vtx_index);     idx_write[4] = (ImDrawIdx)(vtx_index + 2); idx_write[5] = (ImDrawIdx)(vtx_index + 3);
+#endif
+                vtx_write += 4;
+                vtx_index += 4;
+                idx_write += 6;
+            }
+            draw_list->_VtxWritePtr   = vtx_write;
+            draw_list->_IdxWritePtr   = idx_write;
+            draw_list->_VtxCurrentIdx = vtx_index;
+            return;
+        }
+    }
+
+    if (!text_end)
+        text_end = text_begin + ImStrlen(text_begin); // ImGui:: functions generally already provides a valid text_end, so this is merely to handle direct calls.
 
     // Fast-forward to first visible line
     const char* s = text_begin;
@@ -8243,11 +8821,122 @@ begin:
     ImDrawIdx*   idx_write = draw_list->_IdxWritePtr;
     unsigned int vtx_index = draw_list->_VtxCurrentIdx;
     const int cmd_count = draw_list->CmdBuffer.Size;
-    const bool cpu_fine_clip = (flags & ImDrawTextFlags_CpuFineClip) != 0;
 
     const ImU32 col_untinted = col | ~IM_COL32_A_MASK;
     const char* word_wrap_eol = NULL;
 
+    if (!word_wrap_enabled && !cpu_fine_clip) IM_LIKELY
+    {
+        const float clip_x = clip_rect.x;
+        const float clip_z = clip_rect.z;
+        const float clip_w = clip_rect.w;
+        const ImU16* idx_lookup = baked->IndexLookup.Data;
+        unsigned int idx_size   = (unsigned int)baked->IndexLookup.Size;
+        const ImFontGlyph* glyphs = baked->Glyphs.Data;
+
+        while (s < text_end)
+        {
+            unsigned int c = (unsigned char)*s;
+            if (c < 0x80) IM_LIKELY
+                s += 1;
+            else
+                s += ImTextCharFromUtf8(&c, s, text_end);
+
+            if (c < 32)
+            {
+                if (c == '\n')
+                {
+                    x = origin_x;
+                    y += line_height;
+                    if (y > clip_w)
+                        break;
+                    continue;
+                }
+                if (c == '\r')
+                    continue;
+            }
+
+            const ImFontGlyph* glyph;
+            if (c < idx_size) IM_LIKELY
+            {
+                const int gi = (int)idx_lookup[c];
+                if (gi != IM_FONTGLYPH_INDEX_UNUSED) IM_LIKELY
+                {
+                    glyph = (gi == IM_FONTGLYPH_INDEX_NOT_FOUND) ? &glyphs[baked->FallbackGlyphIndex] : &glyphs[gi];
+                }
+                else
+                {
+                    glyph = baked->FindGlyph((ImWchar)c);
+                    idx_lookup = baked->IndexLookup.Data;
+                    idx_size   = (unsigned int)baked->IndexLookup.Size;
+                    glyphs     = baked->Glyphs.Data;
+                }
+            }
+            else
+            {
+                glyph = baked->FindGlyph((ImWchar)c);
+                idx_lookup = baked->IndexLookup.Data;
+                idx_size   = (unsigned int)baked->IndexLookup.Size;
+                glyphs     = baked->Glyphs.Data;
+            }
+
+            const float char_width = unit_scale ? glyph->AdvanceX : (glyph->AdvanceX * scale);
+            if (glyph->Visible)
+            {
+                const float x1 = x + (unit_scale ? glyph->X0 : (glyph->X0 * scale));
+                const float x2 = x + (unit_scale ? glyph->X1 : (glyph->X1 * scale));
+                if (x1 <= clip_z && x2 >= clip_x)
+                {
+                    const ImU32 glyph_col = glyph->Colored ? col_untinted : col;
+#if IMGUI_DRAW_X64_SSE2 && !defined(IMGUI_OVERRIDE_DRAWVERT_STRUCT_LAYOUT)
+                    const __m128 gxy = _mm_loadu_ps(&glyph->X0);
+                    const __m128 xy  = _mm_add_ps(unit_scale ? gxy : _mm_mul_ps(gxy, _mm_set1_ps(scale)), _mm_set_ps(y, x, y, x));
+                    const __m128 uv  = _mm_loadu_ps(&glyph->U0);
+                    _mm_storeu_ps(&vtx_write[0].pos.x, _mm_movelh_ps(xy, uv));
+                    vtx_write[0].col = glyph_col;
+                    _mm_storeu_ps(&vtx_write[1].pos.x, _mm_shuffle_ps(xy, uv, _MM_SHUFFLE(1, 2, 1, 2)));
+                    vtx_write[1].col = glyph_col;
+                    _mm_storeu_ps(&vtx_write[2].pos.x, _mm_movehl_ps(uv, xy));
+                    vtx_write[2].col = glyph_col;
+                    _mm_storeu_ps(&vtx_write[3].pos.x, _mm_shuffle_ps(xy, uv, _MM_SHUFFLE(3, 0, 3, 0)));
+                    vtx_write[3].col = glyph_col;
+                    if (sizeof(ImDrawIdx) == 2)
+                    {
+                        const ImU64 i0 = (ImU64)(ImU16)(vtx_index);
+                        const ImU64 i1 = (ImU64)(ImU16)(vtx_index + 1);
+                        const ImU64 i2 = (ImU64)(ImU16)(vtx_index + 2);
+                        const ImU64 i3 = (ImU64)(ImU16)(vtx_index + 3);
+                        const ImU64 idx03 = i0 | (i1 << 16) | (i2 << 32) | (i0 << 48);
+                        const ImU32 idx45 = (ImU32)i2 | ((ImU32)i3 << 16);
+                        memcpy(idx_write, &idx03, 8);
+                        memcpy((char*)idx_write + 8, &idx45, 4);
+                    }
+                    else
+                    {
+                        idx_write[0] = (ImDrawIdx)(vtx_index);     idx_write[1] = (ImDrawIdx)(vtx_index + 1); idx_write[2] = (ImDrawIdx)(vtx_index + 2);
+                        idx_write[3] = (ImDrawIdx)(vtx_index);     idx_write[4] = (ImDrawIdx)(vtx_index + 2); idx_write[5] = (ImDrawIdx)(vtx_index + 3);
+                    }
+#else
+                    const float y1 = y + (unit_scale ? glyph->Y0 : (glyph->Y0 * scale));
+                    const float y2 = y + (unit_scale ? glyph->Y1 : (glyph->Y1 * scale));
+                    const float u1 = glyph->U0, v1 = glyph->V0;
+                    const float u2 = glyph->U1, v2 = glyph->V1;
+                    vtx_write[0].pos.x = x1; vtx_write[0].pos.y = y1; vtx_write[0].col = glyph_col; vtx_write[0].uv.x = u1; vtx_write[0].uv.y = v1;
+                    vtx_write[1].pos.x = x2; vtx_write[1].pos.y = y1; vtx_write[1].col = glyph_col; vtx_write[1].uv.x = u2; vtx_write[1].uv.y = v1;
+                    vtx_write[2].pos.x = x2; vtx_write[2].pos.y = y2; vtx_write[2].col = glyph_col; vtx_write[2].uv.x = u2; vtx_write[2].uv.y = v2;
+                    vtx_write[3].pos.x = x1; vtx_write[3].pos.y = y2; vtx_write[3].col = glyph_col; vtx_write[3].uv.x = u1; vtx_write[3].uv.y = v2;
+                    idx_write[0] = (ImDrawIdx)(vtx_index);     idx_write[1] = (ImDrawIdx)(vtx_index + 1); idx_write[2] = (ImDrawIdx)(vtx_index + 2);
+                    idx_write[3] = (ImDrawIdx)(vtx_index);     idx_write[4] = (ImDrawIdx)(vtx_index + 2); idx_write[5] = (ImDrawIdx)(vtx_index + 3);
+#endif
+                    vtx_write += 4;
+                    vtx_index += 4;
+                    idx_write += 6;
+                }
+            }
+            x += char_width;
+        }
+    }
+    else
     while (s < text_end)
     {
         if (word_wrap_enabled)

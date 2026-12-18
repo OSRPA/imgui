@@ -46,6 +46,12 @@ Index of this file:
 
 // System includes
 #include <stdint.h>     // intptr_t
+#if (defined(_M_X64) || defined(_M_AMD64) || defined(__x86_64__)) && !defined(IMGUI_DISABLE_RHIDEN_SIMD)
+#define IMGUI_WIDGETS_X64_SSE2 1
+#include <emmintrin.h>
+#else
+#define IMGUI_WIDGETS_X64_SSE2 0
+#endif
 
 //-------------------------------------------------------------------------
 // Warnings
@@ -6202,6 +6208,339 @@ static void RenderArrowsForVerticalBar(ImDrawList* draw_list, ImVec2 p, ImVec2 h
     RenderArrowPointingAt(draw_list, ImVec2(p.x + bar_w - half_sz.x,     p.y), half_sz,                              ImGuiDir_Left,  IM_COL32(255,255,255,alpha8));
 }
 
+// Plain .bss POD caches for ColorPicker4() Fermi Bright-Booth views (zero TLS, zero dynamic init).
+namespace
+{
+    inline float FermiPickerLinearToSrgb(float x)
+    {
+        if (x <= 0.0f) return 0.0f;
+        if (x >= 1.0f) return 1.0f;
+        if (x <= 0.0031308f) return 12.92f * x;
+        const float u = ImSqrt(ImSqrt(x));
+        float p = 8.1256006032e-02f;
+        p = p * u - 4.7369167228e-01f;
+        p = p * u + 1.2215813756e+00f;
+        p = p * u - 1.8515818063e+00f;
+        p = p * u + 1.8735167716e+00f;
+        p = p * u - 1.4419723285e+00f;
+        p = p * u + 1.5357030306e+00f;
+        p = p * u + 1.1300099353e-01f;
+        p = p * u - 5.7812325916e-02f;
+        return ImSaturate(p);
+    }
+
+    inline ImU32 FermiPickerToU32(float tau_v, float r_v, float th_v, float fermi_sr, float style_alpha)
+    {
+        const ImGui::RGB lin = ImGui::ColorConvertFermitoLinearSRGBEx({ tau_v, r_v, th_v }, fermi_sr);
+        return ImGui::ColorConvertFloat4ToU32(ImVec4(FermiPickerLinearToSrgb(lin.r), FermiPickerLinearToSrgb(lin.g), FermiPickerLinearToSrgb(lin.b), style_alpha));
+    }
+
+    // Trivial C POD matching default ImDrawVert layout (zero constructors, plain .bss)
+    struct FermiCachedVtx
+    {
+        float x, y;
+        float u, v;
+        ImU32 col;
+    };
+
+    static void ReplayFermiCachedMesh(ImDrawList* draw_list, const FermiCachedVtx* verts, int vtx_count,
+                                      const ImDrawIdx* rel_idx, int idx_count, float dx, float dy)
+    {
+        if (vtx_count <= 0 || idx_count <= 0)
+            return;
+        draw_list->PrimReserve(idx_count, vtx_count);
+        ImDrawVert* vtx_dst = draw_list->_VtxWritePtr;
+        ImDrawIdx*  idx_dst = draw_list->_IdxWritePtr;
+        const ImDrawIdx base_idx = static_cast<ImDrawIdx>(draw_list->_VtxCurrentIdx);
+#if !defined(IMGUI_OVERRIDE_DRAWVERT_STRUCT_LAYOUT)
+        IM_STATIC_ASSERT(sizeof(ImDrawVert) == sizeof(FermiCachedVtx));
+        if (dx == 0.0f && dy == 0.0f)
+        {
+            memcpy(vtx_dst, verts, static_cast<size_t>(vtx_count) * sizeof(ImDrawVert));
+        }
+        else
+        {
+            for (int i = 0; i < vtx_count; ++i)
+            {
+                vtx_dst[i].pos.x = verts[i].x + dx;
+                vtx_dst[i].pos.y = verts[i].y + dy;
+                vtx_dst[i].uv.x  = verts[i].u;
+                vtx_dst[i].uv.y  = verts[i].v;
+                vtx_dst[i].col   = verts[i].col;
+            }
+        }
+#else
+        for (int i = 0; i < vtx_count; ++i)
+        {
+            vtx_dst[i].pos = ImVec2(verts[i].x + dx, verts[i].y + dy);
+            vtx_dst[i].uv  = ImVec2(verts[i].u, verts[i].v);
+            vtx_dst[i].col = verts[i].col;
+        }
+#endif
+        int i = 0;
+#if IMGUI_WIDGETS_X64_SSE2
+        if (sizeof(ImDrawIdx) == 2)
+        {
+            const __m128i vbase = _mm_set1_epi16(static_cast<short>(base_idx));
+            for (; i + 8 <= idx_count; i += 8)
+            {
+                const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(rel_idx + i));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(idx_dst + i), _mm_add_epi16(v, vbase));
+            }
+        }
+        else if (sizeof(ImDrawIdx) == 4)
+        {
+            const __m128i vbase = _mm_set1_epi32(static_cast<int>(base_idx));
+            for (; i + 4 <= idx_count; i += 4)
+            {
+                const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(rel_idx + i));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(idx_dst + i), _mm_add_epi32(v, vbase));
+            }
+        }
+#endif
+        for (; i < idx_count; ++i)
+            idx_dst[i] = static_cast<ImDrawIdx>(base_idx + rel_idx[i]);
+        draw_list->_VtxWritePtr = vtx_dst + vtx_count;
+        draw_list->_IdxWritePtr = idx_dst + idx_count;
+        draw_list->_VtxCurrentIdx += static_cast<unsigned int>(vtx_count);
+    }
+
+    struct FermiHueBarU32Cache
+    {
+        float sr;
+        int   alpha8;
+        int   steps;
+        bool  valid;
+        ImU32 col_hues[96 + 1];
+        bool  geom_valid;
+        float geom_ox, geom_oy, geom_w, geom_h, geom_uv_x, geom_uv_y;
+        int   vtx_count, idx_count;
+        FermiCachedVtx verts[(96 + 1) * 2];
+        ImDrawIdx      indices[96 * 6];
+    };
+
+    struct FermiLeafCache
+    {
+        float h;
+        float sr;
+        int   alpha8;
+        int   n_rows;
+        float r_leaf_peak;
+        bool  valid;
+        float v_rows[32 + 2];
+        float r_rows[32 + 2];
+        ImU32 leaf_cols[32 + 2][12 + 1];
+        bool  geom_valid;
+        float geom_ox, geom_oy, geom_size, geom_uv_x, geom_uv_y;
+        int   vtx_count, idx_count;
+        FermiCachedVtx verts[(32 + 2) * (12 + 1)];
+        ImDrawIdx      indices[(32 + 1) * 12 * 6];
+    };
+
+    struct FermiCylCache
+    {
+        float v;
+        float sr;
+        int   alpha8;
+        bool  valid;
+        ImU32 sv_cols[16 + 1][16 + 1];
+        bool  geom_valid;
+        float geom_ox, geom_oy, geom_size, geom_uv_x, geom_uv_y;
+        int   vtx_count, idx_count;
+        FermiCachedVtx verts[(16 + 1) * (16 + 1)];
+        ImDrawIdx      indices[16 * 16 * 6];
+    };
+
+    struct FermiSliceCache
+    {
+        float v;
+        float sr;
+        int   alpha8;
+        float chart_scale;
+        bool  valid;
+        float edge_rad_norm[96 + 1];
+        float cos_a[96 + 1];
+        float sin_a[96 + 1];
+        ImU32 ring_cols[16 + 1][96 + 1];
+        bool  geom_valid;
+        float geom_cx, geom_cy, geom_rad, geom_uv_x, geom_uv_y;
+        int   vtx_count, idx_count;
+        FermiCachedVtx verts[(16 + 1) * (96 + 1)];
+        ImDrawIdx      indices[16 * 96 * 6];
+    };
+
+    struct FermiLumBarCache
+    {
+        float sr;
+        int   alpha8;
+        bool  valid;
+        ImU32 lum_cols[32 + 1];
+        bool  geom_valid;
+        float geom_ox, geom_oy, geom_w, geom_h, geom_uv_x, geom_uv_y;
+        int   vtx_count, idx_count;
+        FermiCachedVtx verts[(32 + 1) * 2];
+        ImDrawIdx      indices[32 * 6];
+    };
+
+    FermiHueBarU32Cache g_FermiHueBarU32Cache;
+    FermiLeafCache      g_FermiLeafCache;
+    FermiCylCache       g_FermiCylCache;
+    FermiSliceCache     g_FermiSliceCache;
+    FermiLumBarCache    g_FermiLumBarCache;
+
+    FermiHueBarU32Cache& EnsureFermiHueBarU32Cache(float fermi_sr, float style_alpha, int style_alpha8)
+    {
+        if (!g_FermiHueBarU32Cache.valid || g_FermiHueBarU32Cache.alpha8 != style_alpha8 || ImFabs(g_FermiHueBarU32Cache.sr - fermi_sr) >= 1e-6f)
+        {
+            int steps = 96;
+            const ImVec4* tbl = ImGui::ColorFermiHueBarTableEx(fermi_sr, &steps);
+            if (steps > 96) steps = 96;
+            for (int i = 0; i <= steps; ++i)
+            {
+                ImVec4 hc = tbl[i];
+                hc.w = style_alpha;
+                g_FermiHueBarU32Cache.col_hues[i] = ImGui::ColorConvertFloat4ToU32(hc);
+            }
+            g_FermiHueBarU32Cache.sr = fermi_sr;
+            g_FermiHueBarU32Cache.alpha8 = style_alpha8;
+            g_FermiHueBarU32Cache.steps = steps;
+            g_FermiHueBarU32Cache.valid = true;
+            g_FermiHueBarU32Cache.geom_valid = false;
+        }
+        return g_FermiHueBarU32Cache;
+    }
+
+    FermiLeafCache& EnsureFermiLeafCache(float H, float fermi_sr, float style_alpha, int style_alpha8)
+    {
+        if (!g_FermiLeafCache.valid || g_FermiLeafCache.alpha8 != style_alpha8 || ImFabs(g_FermiLeafCache.h - H) >= 1e-6f || ImFabs(g_FermiLeafCache.sr - fermi_sr) >= 1e-6f)
+        {
+            constexpr int n_v_base = 32;
+            constexpr int n_u = 12;
+            const float tau_max = ImGui::ColorFermiTauMaxEx(fermi_sr);
+            const float h_theta = H * 2.0f * IM_PI;
+            const float v_cusp = ImClamp(ImGui::ColorFermiCuspVEx(H, fermi_sr), 0.01f, 0.99f);
+            int n_rows = 0;
+            bool inserted_cusp = false;
+            for (int iv = 0; iv <= n_v_base; ++iv)
+            {
+                const float v_val = 1.0f - static_cast<float>(iv) / static_cast<float>(n_v_base);
+                if (!inserted_cusp && v_val < v_cusp)
+                {
+                    if (n_rows == 0 || ImFabs(g_FermiLeafCache.v_rows[n_rows - 1] - v_cusp) > 1e-4f)
+                        g_FermiLeafCache.v_rows[n_rows++] = v_cusp;
+                    inserted_cusp = true;
+                }
+                if (n_rows == 0 || ImFabs(g_FermiLeafCache.v_rows[n_rows - 1] - v_val) > 1e-4f)
+                    g_FermiLeafCache.v_rows[n_rows++] = v_val;
+            }
+            float r_leaf_peak = 0.0f;
+            for (int ir = 0; ir < n_rows; ++ir)
+            {
+                const float rm = ImGui::ColorFermiRMaxEx(g_FermiLeafCache.v_rows[ir] * tau_max, h_theta, fermi_sr);
+                g_FermiLeafCache.r_rows[ir] = rm;
+                if (rm > r_leaf_peak) r_leaf_peak = rm;
+            }
+            for (int ir = 0; ir < n_rows; ++ir)
+            {
+                const float tau_r = g_FermiLeafCache.v_rows[ir] * tau_max;
+                const float r_row = g_FermiLeafCache.r_rows[ir];
+                for (int iu = 0; iu <= n_u; ++iu)
+                    g_FermiLeafCache.leaf_cols[ir][iu] = FermiPickerToU32(tau_r, (static_cast<float>(iu) / static_cast<float>(n_u)) * r_row, h_theta, fermi_sr, style_alpha);
+            }
+            g_FermiLeafCache.h = H;
+            g_FermiLeafCache.sr = fermi_sr;
+            g_FermiLeafCache.alpha8 = style_alpha8;
+            g_FermiLeafCache.n_rows = n_rows;
+            g_FermiLeafCache.r_leaf_peak = r_leaf_peak;
+            g_FermiLeafCache.valid = true;
+            g_FermiLeafCache.geom_valid = false;
+        }
+        return g_FermiLeafCache;
+    }
+
+    FermiCylCache& EnsureFermiCylCache(float V, float fermi_sr, float style_alpha, int style_alpha8)
+    {
+        if (!g_FermiCylCache.valid || g_FermiCylCache.alpha8 != style_alpha8 || ImFabs(g_FermiCylCache.v - V) >= 1e-6f || ImFabs(g_FermiCylCache.sr - fermi_sr) >= 1e-6f)
+        {
+            constexpr int sv_grid = 16;
+            const float tau_v = V * ImGui::ColorFermiTauMaxEx(fermi_sr);
+            for (int ix = 0; ix <= sv_grid; ++ix)
+            {
+                const float th_cell = ImGui::ColorFermiHueBarToHEx(static_cast<float>(ix) / static_cast<float>(sv_grid), fermi_sr) * 2.0f * IM_PI;
+                const float rm_cell = ImGui::ColorFermiRMaxEx(tau_v, th_cell, fermi_sr);
+                for (int iy = 0; iy <= sv_grid; ++iy)
+                    g_FermiCylCache.sv_cols[iy][ix] = FermiPickerToU32(tau_v, (1.0f - static_cast<float>(iy) / static_cast<float>(sv_grid)) * rm_cell, th_cell, fermi_sr, style_alpha);
+            }
+            g_FermiCylCache.v = V;
+            g_FermiCylCache.sr = fermi_sr;
+            g_FermiCylCache.alpha8 = style_alpha8;
+            g_FermiCylCache.valid = true;
+            g_FermiCylCache.geom_valid = false;
+        }
+        return g_FermiCylCache;
+    }
+
+    FermiSliceCache& EnsureFermiSliceCache(float V, float fermi_sr, float style_alpha, int style_alpha8)
+    {
+        if (!g_FermiSliceCache.valid || g_FermiSliceCache.alpha8 != style_alpha8 || ImFabs(g_FermiSliceCache.v - V) >= 1e-6f || ImFabs(g_FermiSliceCache.sr - fermi_sr) >= 1e-6f)
+        {
+            constexpr int n_ang = 96;
+            constexpr int n_rad = 16;
+            const float tau_v = V * ImGui::ColorFermiTauMaxEx(fermi_sr);
+            const float chart_scale = ImMax(ImGui::ColorFermiGlobalChartRhoMaxEx(fermi_sr, ImGui::ImGuiFermiProjMode_Conformal) * 1.04f, 1.0f);
+            for (int ia = 0; ia <= n_ang; ++ia)
+            {
+                const float th_a = (static_cast<float>(ia) / static_cast<float>(n_ang)) * 2.0f * IM_PI;
+                g_FermiSliceCache.cos_a[ia] = ImCos(th_a);
+                g_FermiSliceCache.sin_a[ia] = ImSin(th_a);
+                const float rm_a = ImGui::ColorFermiRMaxEx(tau_v, th_a, fermi_sr);
+                const ImVec2 xy_max = ImGui::ColorFermiToChartXY({ tau_v, rm_a, th_a }, fermi_sr, ImGui::ImGuiFermiProjMode_Conformal);
+                const float rho_max_a = ImSqrt(xy_max.x * xy_max.x + xy_max.y * xy_max.y);
+                g_FermiSliceCache.edge_rad_norm[ia] = ImSaturate(rho_max_a / chart_scale);
+                for (int ir = 0; ir <= n_rad; ++ir)
+                {
+                    float r_v = 0.0f;
+                    if (ir == n_rad)
+                        r_v = rm_a;
+                    else if (ir > 0 && rm_a > 1e-6f)
+                    {
+                        const float rho_r = (static_cast<float>(ir) / static_cast<float>(n_rad)) * rho_max_a;
+                        r_v = ImMin(ImGui::ColorFermiChartXYToFermi(ImVec2(rho_r, 0.0f), tau_v, fermi_sr, ImGui::ImGuiFermiProjMode_Conformal).r, rm_a);
+                    }
+                    g_FermiSliceCache.ring_cols[ir][ia] = FermiPickerToU32(tau_v, r_v, th_a, fermi_sr, style_alpha);
+                }
+            }
+            g_FermiSliceCache.v = V;
+            g_FermiSliceCache.sr = fermi_sr;
+            g_FermiSliceCache.alpha8 = style_alpha8;
+            g_FermiSliceCache.chart_scale = chart_scale;
+            g_FermiSliceCache.valid = true;
+            g_FermiSliceCache.geom_valid = false;
+        }
+        return g_FermiSliceCache;
+    }
+
+    FermiLumBarCache& EnsureFermiLumBarCache(float fermi_sr, float style_alpha, int style_alpha8)
+    {
+        if (!g_FermiLumBarCache.valid || g_FermiLumBarCache.alpha8 != style_alpha8 || ImFabs(g_FermiLumBarCache.sr - fermi_sr) >= 1e-6f)
+        {
+            constexpr int lum_steps = 32;
+            for (int i = 0; i <= lum_steps; ++i)
+            {
+                const float v_i = 1.0f - static_cast<float>(i) / static_cast<float>(lum_steps);
+                ImVec4 c(1, 1, 1, style_alpha);
+                ImGui::ColorConvertFermitoRGBEx(0.0f, 0.0f, v_i, fermi_sr, c.x, c.y, c.z);
+                g_FermiLumBarCache.lum_cols[i] = ImGui::ColorConvertFloat4ToU32(c);
+            }
+            g_FermiLumBarCache.sr = fermi_sr;
+            g_FermiLumBarCache.alpha8 = style_alpha8;
+            g_FermiLumBarCache.valid = true;
+            g_FermiLumBarCache.geom_valid = false;
+        }
+        return g_FermiLumBarCache;
+    }
+}
+
 // Note: ColorPicker4() only accesses 3 floats if ImGuiColorEditFlags_NoAlpha flag is set.
 // (In C++ the 'float col[4]' notation for a function argument is equivalent to 'float* col', we only specify a size to facilitate understanding of the code.)
 // FIXME: we adjust the big color square height based on item width, which may cause a flickering feedback loop (if automatic height makes a vertical scrollbar appears, affecting automatic width..)
@@ -6360,19 +6699,14 @@ bool ImGui::ColorPicker4(const char* label, float col[4], ImGuiColorEditFlags fl
         {
             // Leaf view: Fermi Equidistant constant-hue gamut locus (X = exact JND chroma r, Y = Lightness tau), vertical bar = Hue
             const float tau_max = ColorFermiTauMaxEx(fermi_sr);
-            const float h_theta = H * 2.0f * IM_PI;
-            const float v_cusp = ColorFermiCuspVEx(H, fermi_sr);
-            float r_leaf_peak = ColorFermiRMaxEx(v_cusp * tau_max, h_theta, fermi_sr);
-            for (int iv = 1; iv < 32; ++iv)
-            {
-                const float rm_i = ColorFermiRMaxEx((static_cast<float>(iv) / 32.0f) * tau_max, h_theta, fermi_sr);
-                if (rm_i > r_leaf_peak) r_leaf_peak = rm_i;
-            }
-            const float r_leaf_scale = ImMax(r_leaf_peak * 1.04f, 1.0f);
 
             InvisibleButton("sv", ImVec2(sv_picker_size, sv_picker_size));
             if (IsItemActive() && !is_readonly)
             {
+                const int input_alpha8 = IM_F32_TO_INT8_SAT(style.Alpha);
+                const FermiLeafCache& leaf_in = EnsureFermiLeafCache(H, fermi_sr, style.Alpha, input_alpha8);
+                const float r_leaf_scale = ImMax(leaf_in.r_leaf_peak * 1.04f, 1.0f);
+                const float h_theta = H * 2.0f * IM_PI;
                 V = 1.0f - ImSaturate((io.MousePos.y - picker_pos.y) / (sv_picker_size - 1));
                 const float r_at_v = ColorFermiRMaxEx(V * tau_max, h_theta, fermi_sr);
                 const float r_mouse = ImSaturate((io.MousePos.x - picker_pos.x) / (sv_picker_size - 1)) * r_leaf_scale;
@@ -6642,24 +6976,18 @@ bool ImGui::ColorPicker4(const char* label, float col[4], ImGuiColorEditFlags fl
     const ImU32 col_black = IM_COL32(0,0,0,style_alpha8);
     const ImU32 col_white = IM_COL32(255,255,255,style_alpha8);
     const ImU32 col_midgrey = IM_COL32(128,128,128,style_alpha8);
-    int hue_steps = 96;
-    const ImVec4* hue_bar_tbl = ColorFermiHueBarTableEx(fermi_sr, &hue_steps);
-    ImU32 col_hues[96 + 1];
-    for (int i = 0; i <= hue_steps; ++i)
-    {
-        ImVec4 hc = hue_bar_tbl[i];
-        hc.w = style.Alpha;
-        col_hues[i] = ColorConvertFloat4ToU32(hc);
-    }
+    FermiHueBarU32Cache& hue_cache = EnsureFermiHueBarU32Cache(fermi_sr, style.Alpha, style_alpha8);
+    const int hue_steps = hue_cache.steps;
+    const ImU32* col_hues = hue_cache.col_hues;
 
-    ImVec4 hue_color_f(1, 1, 1, style.Alpha); ColorConvertFermitoRGBEx(H, 1.0f, ColorFermiCuspVEx(H, fermi_sr), fermi_sr, hue_color_f.x, hue_color_f.y, hue_color_f.z);
-    ImU32 hue_color32 = ColorConvertFloat4ToU32(hue_color_f);
     ImU32 user_col32_striped_of_alpha = ColorConvertFloat4ToU32(ImVec4(R, G, B, style.Alpha)); // Important: this is still including the main rendering/style alpha!!
 
     ImVec2 sv_cursor_pos;
 
     if (flags & ImGuiColorEditFlags_PickerHueWheel)
     {
+        ImVec4 hue_color_f(1, 1, 1, style.Alpha); ColorConvertFermitoRGBEx(H, 1.0f, ColorFermiCuspVEx(H, fermi_sr), fermi_sr, hue_color_f.x, hue_color_f.y, hue_color_f.z);
+        ImU32 hue_color32 = ColorConvertFloat4ToU32(hue_color_f);
         // Render Hue Wheel (Fermi cusp colors, arc-length parameterized starting at Red)
         const float aeps = 0.5f / wheel_r_outer; // Half a pixel arc length in radians (2pi cancels out).
         const int segment_per_arc = ImMax(1, (int)wheel_r_outer / 96);
@@ -6709,73 +7037,62 @@ bool ImGui::ColorPicker4(const char* label, float col[4], ImGuiColorEditFlags fl
     {
         // Render 2D Fermi View (Leaf / Cylinder / Conformal Slice) + Vertical Bar
         const float tau_max = ColorFermiTauMaxEx(fermi_sr);
-        const auto fermi_to_u32 = [&](float tau_v, float r_v, float th_v) -> ImU32
-        {
-            auto srgb = [](float x) -> float
-            {
-                if (x <= 0.0f) return 0.0f;
-                if (x >= 1.0f) return 1.0f;
-                return (x <= 0.0031308f) ? (12.92f * x) : (1.055f * ImPow(x, 1.0f / 2.4f) - 0.055f);
-            };
-            const RGB lin = ColorConvertFermitoLinearSRGBEx({ tau_v, r_v, th_v }, fermi_sr);
-            return ColorConvertFloat4ToU32(ImVec4(srgb(lin.r), srgb(lin.g), srgb(lin.b), style.Alpha));
-        };
         if (fermi_view_mode == 2)
         {
-            // Conformal (isothermal) 2-D iso-lightness Slice: preserves local angles & circular JND ellipses (y-up, 1:1 webgpucode)
+            // Conformal (isothermal) 2-D iso-lightness Slice: shared-vertex cached mesh replay
             draw_list->AddRectFilled(picker_pos, picker_pos + ImVec2(sv_picker_size, sv_picker_size), IM_COL32(22, 22, 26, style_alpha8));
             const ImVec2 center(picker_pos.x + sv_picker_size * 0.5f, picker_pos.y + sv_picker_size * 0.5f);
             const float rad_max = sv_picker_size * 0.48f;
             const float tau_v = V * tau_max;
-            const float chart_scale = ImMax(ColorFermiGlobalChartRhoMaxEx(fermi_sr, ImGuiFermiProjMode_Conformal) * 1.04f, 1.0f);
             constexpr int n_ang = 96;
             constexpr int n_rad = 16;
-            float edge_rad[n_ang + 1];
-            ImU32 ring_cols[n_rad + 1][n_ang + 1];
-            for (int ia = 0; ia <= n_ang; ++ia)
-            {
-                const float th_a = (static_cast<float>(ia) / static_cast<float>(n_ang)) * 2.0f * IM_PI;
-                const float rm_a = ColorFermiRMaxEx(tau_v, th_a, fermi_sr);
-                const ImVec2 xy_max = ColorFermiToChartXY({ tau_v, rm_a, th_a }, fermi_sr, ImGuiFermiProjMode_Conformal);
-                const float rho_max_a = ImSqrt(xy_max.x * xy_max.x + xy_max.y * xy_max.y);
-                edge_rad[ia] = rad_max * ImSaturate(rho_max_a / chart_scale);
-                for (int ir = 0; ir <= n_rad; ++ir)
-                {
-                    float r_v = 0.0f;
-                    if (ir == n_rad)
-                        r_v = rm_a;
-                    else if (ir > 0 && rm_a > 1e-6f)
-                    {
-                        const float rho_r = (static_cast<float>(ir) / static_cast<float>(n_rad)) * rho_max_a;
-                        r_v = ImMin(ColorFermiChartXYToFermi(ImVec2(rho_r, 0.0f), tau_v, fermi_sr, ImGuiFermiProjMode_Conformal).r, rm_a);
-                    }
-                    ring_cols[ir][ia] = fermi_to_u32(tau_v, r_v, th_a);
-                }
-            }
+            FermiSliceCache& sc = EnsureFermiSliceCache(V, fermi_sr, style.Alpha, style_alpha8);
+            const float chart_scale = sc.chart_scale;
             draw_list->AddCircle(center, rad_max, IM_COL32(52, 52, 60, style_alpha8), n_ang, 1.0f);
             const ImVec2 uv_white = GetFontTexUvWhitePixel();
-            for (int ir = 0; ir < n_rad; ++ir)
+            if (!sc.geom_valid || sc.geom_rad != rad_max || sc.geom_uv_x != uv_white.x || sc.geom_uv_y != uv_white.y)
             {
-                const float f0 = static_cast<float>(ir) / static_cast<float>(n_rad);
-                const float f1 = static_cast<float>(ir + 1) / static_cast<float>(n_rad);
-                for (int ia = 0; ia < n_ang; ++ia)
+                constexpr int stride = n_ang + 1;
+                int vi = 0;
+                for (int ir = 0; ir <= n_rad; ++ir)
                 {
-                    const float a0 = (static_cast<float>(ia) / static_cast<float>(n_ang)) * 2.0f * IM_PI;
-                    const float a1 = (static_cast<float>(ia + 1) / static_cast<float>(n_ang)) * 2.0f * IM_PI;
-                    const ImVec2 p00(center.x + ImCos(a0) * edge_rad[ia] * f0, center.y - ImSin(a0) * edge_rad[ia] * f0);
-                    const ImVec2 p10(center.x + ImCos(a0) * edge_rad[ia] * f1, center.y - ImSin(a0) * edge_rad[ia] * f1);
-                    const ImVec2 p11(center.x + ImCos(a1) * edge_rad[ia + 1] * f1, center.y - ImSin(a1) * edge_rad[ia + 1] * f1);
-                    const ImVec2 p01(center.x + ImCos(a1) * edge_rad[ia + 1] * f0, center.y - ImSin(a1) * edge_rad[ia + 1] * f0);
-                    const ImDrawIdx idx = (ImDrawIdx)draw_list->_VtxCurrentIdx;
-                    draw_list->PrimReserve(6, 4);
-                    draw_list->PrimWriteVtx(p00, uv_white, ring_cols[ir][ia]);
-                    draw_list->PrimWriteVtx(p10, uv_white, ring_cols[ir + 1][ia]);
-                    draw_list->PrimWriteVtx(p11, uv_white, ring_cols[ir + 1][ia + 1]);
-                    draw_list->PrimWriteVtx(p01, uv_white, ring_cols[ir][ia + 1]);
-                    draw_list->PrimWriteIdx(idx); draw_list->PrimWriteIdx((ImDrawIdx)(idx + 1)); draw_list->PrimWriteIdx((ImDrawIdx)(idx + 2));
-                    draw_list->PrimWriteIdx(idx); draw_list->PrimWriteIdx((ImDrawIdx)(idx + 2)); draw_list->PrimWriteIdx((ImDrawIdx)(idx + 3));
+                    const float fr = static_cast<float>(ir) / static_cast<float>(n_rad);
+                    for (int ia = 0; ia <= n_ang; ++ia)
+                    {
+                        const float r = rad_max * sc.edge_rad_norm[ia] * fr;
+                        FermiCachedVtx& v = sc.verts[vi++];
+                        v.x   = center.x + sc.cos_a[ia] * r;
+                        v.y   = center.y - sc.sin_a[ia] * r;
+                        v.u   = uv_white.x;
+                        v.v   = uv_white.y;
+                        v.col = sc.ring_cols[ir][ia];
+                    }
                 }
+                int ii = 0;
+                for (int ir = 0; ir < n_rad; ++ir)
+                {
+                    const int r0 = ir * stride;
+                    const int r1 = (ir + 1) * stride;
+                    for (int ia = 0; ia < n_ang; ++ia)
+                    {
+                        const ImDrawIdx v00 = static_cast<ImDrawIdx>(r0 + ia);
+                        const ImDrawIdx v10 = static_cast<ImDrawIdx>(r1 + ia);
+                        const ImDrawIdx v11 = static_cast<ImDrawIdx>(r1 + ia + 1);
+                        const ImDrawIdx v01 = static_cast<ImDrawIdx>(r0 + ia + 1);
+                        sc.indices[ii++] = v00; sc.indices[ii++] = v10; sc.indices[ii++] = v11;
+                        sc.indices[ii++] = v00; sc.indices[ii++] = v11; sc.indices[ii++] = v01;
+                    }
+                }
+                sc.vtx_count = vi;
+                sc.idx_count = ii;
+                sc.geom_cx = center.x;
+                sc.geom_cy = center.y;
+                sc.geom_rad = rad_max;
+                sc.geom_uv_x = uv_white.x;
+                sc.geom_uv_y = uv_white.y;
+                sc.geom_valid = true;
             }
+            ReplayFermiCachedMesh(draw_list, sc.verts, sc.vtx_count, sc.indices, sc.idx_count, center.x - sc.geom_cx, center.y - sc.geom_cy);
             RenderFrameBorder(picker_pos, picker_pos + ImVec2(sv_picker_size, sv_picker_size), 0.0f);
             const float th_cur = H * 2.0f * IM_PI;
             const ImVec2 xy_cur = ColorFermiToChartXY({ tau_v, ImSaturate(S) * ColorFermiRMaxEx(tau_v, th_cur, fermi_sr), th_cur }, fermi_sr, ImGuiFermiProjMode_Conformal);
@@ -6783,60 +7100,58 @@ bool ImGui::ColorPicker4(const char* label, float col[4], ImGuiColorEditFlags fl
         }
         else if (fermi_view_mode == 0)
         {
-            // Leaf view: Fermi Equidistant constant-hue gamut locus (X = exact JND chroma r, Y = Lightness tau)
+            // Leaf view: Fermi Equidistant constant-hue gamut locus (shared-vertex cached mesh replay)
             draw_list->AddRectFilled(picker_pos, picker_pos + ImVec2(sv_picker_size, sv_picker_size), IM_COL32(22, 22, 26, style_alpha8));
             const float h_theta = H * 2.0f * IM_PI;
-            const float v_cusp = ImClamp(ColorFermiCuspVEx(H, fermi_sr), 0.01f, 0.99f);
-            constexpr int n_v_base = 32;
             constexpr int n_u = 12;
-            float v_rows[n_v_base + 2];
-            int n_rows = 0;
-            bool inserted_cusp = false;
-            for (int iv = 0; iv <= n_v_base; ++iv)
-            {
-                const float v_val = 1.0f - static_cast<float>(iv) / static_cast<float>(n_v_base);
-                if (!inserted_cusp && v_val < v_cusp)
-                {
-                    if (n_rows == 0 || ImFabs(v_rows[n_rows - 1] - v_cusp) > 1e-4f)
-                        v_rows[n_rows++] = v_cusp;
-                    inserted_cusp = true;
-                }
-                if (n_rows == 0 || ImFabs(v_rows[n_rows - 1] - v_val) > 1e-4f)
-                    v_rows[n_rows++] = v_val;
-            }
-            float r_rows[n_v_base + 2];
-            float r_leaf_peak = 0.0f;
-            for (int ir = 0; ir < n_rows; ++ir)
-            {
-                r_rows[ir] = ColorFermiRMaxEx(v_rows[ir] * tau_max, h_theta, fermi_sr);
-                r_leaf_peak = ImMax(r_leaf_peak, r_rows[ir]);
-            }
-            const float r_leaf_scale = ImMax(r_leaf_peak * 1.04f, 1.0f);
-            ImU32 leaf_cols[n_v_base + 2][n_u + 1];
-            for (int ir = 0; ir < n_rows; ++ir)
-                for (int iu = 0; iu <= n_u; ++iu)
-                    leaf_cols[ir][iu] = fermi_to_u32(v_rows[ir] * tau_max, (static_cast<float>(iu) / static_cast<float>(n_u)) * r_rows[ir], h_theta);
+            FermiLeafCache& lc = EnsureFermiLeafCache(H, fermi_sr, style.Alpha, style_alpha8);
+            const int n_rows = lc.n_rows;
+            const float r_leaf_scale = ImMax(lc.r_leaf_peak * 1.04f, 1.0f);
             const ImVec2 uv_white = GetFontTexUvWhitePixel();
-            for (int ir = 0; ir < n_rows - 1; ++ir)
+            if (!lc.geom_valid || lc.geom_size != sv_picker_size || lc.geom_uv_x != uv_white.x || lc.geom_uv_y != uv_white.y)
             {
-                const float y0 = picker_pos.y + (1.0f - v_rows[ir]) * sv_picker_size;
-                const float y1 = picker_pos.y + (1.0f - v_rows[ir + 1]) * sv_picker_size;
-                const float w0 = ImSaturate(r_rows[ir] / r_leaf_scale) * sv_picker_size;
-                const float w1 = ImSaturate(r_rows[ir + 1] / r_leaf_scale) * sv_picker_size;
-                for (int iu = 0; iu < n_u; ++iu)
+                constexpr int stride = n_u + 1;
+                const float inv_nu = 1.0f / static_cast<float>(n_u);
+                int vi = 0;
+                for (int ir = 0; ir < n_rows; ++ir)
                 {
-                    const float f0 = static_cast<float>(iu) / static_cast<float>(n_u);
-                    const float f1 = static_cast<float>(iu + 1) / static_cast<float>(n_u);
-                    const ImDrawIdx idx = (ImDrawIdx)draw_list->_VtxCurrentIdx;
-                    draw_list->PrimReserve(6, 4);
-                    draw_list->PrimWriteVtx(ImVec2(picker_pos.x + w0 * f0, y0), uv_white, leaf_cols[ir][iu]);
-                    draw_list->PrimWriteVtx(ImVec2(picker_pos.x + w0 * f1, y0), uv_white, leaf_cols[ir][iu + 1]);
-                    draw_list->PrimWriteVtx(ImVec2(picker_pos.x + w1 * f1, y1), uv_white, leaf_cols[ir + 1][iu + 1]);
-                    draw_list->PrimWriteVtx(ImVec2(picker_pos.x + w1 * f0, y1), uv_white, leaf_cols[ir + 1][iu]);
-                    draw_list->PrimWriteIdx(idx); draw_list->PrimWriteIdx((ImDrawIdx)(idx + 1)); draw_list->PrimWriteIdx((ImDrawIdx)(idx + 2));
-                    draw_list->PrimWriteIdx(idx); draw_list->PrimWriteIdx((ImDrawIdx)(idx + 2)); draw_list->PrimWriteIdx((ImDrawIdx)(idx + 3));
+                    const float y = picker_pos.y + (1.0f - lc.v_rows[ir]) * sv_picker_size;
+                    const float w = ImSaturate(lc.r_rows[ir] / r_leaf_scale) * sv_picker_size;
+                    for (int iu = 0; iu <= n_u; ++iu)
+                    {
+                        FermiCachedVtx& v = lc.verts[vi++];
+                        v.x   = picker_pos.x + w * (static_cast<float>(iu) * inv_nu);
+                        v.y   = y;
+                        v.u   = uv_white.x;
+                        v.v   = uv_white.y;
+                        v.col = lc.leaf_cols[ir][iu];
+                    }
                 }
+                int ii = 0;
+                for (int ir = 0; ir < n_rows - 1; ++ir)
+                {
+                    const int r0 = ir * stride;
+                    const int r1 = (ir + 1) * stride;
+                    for (int iu = 0; iu < n_u; ++iu)
+                    {
+                        const ImDrawIdx v00 = static_cast<ImDrawIdx>(r0 + iu);
+                        const ImDrawIdx v01 = static_cast<ImDrawIdx>(r0 + iu + 1);
+                        const ImDrawIdx v11 = static_cast<ImDrawIdx>(r1 + iu + 1);
+                        const ImDrawIdx v10 = static_cast<ImDrawIdx>(r1 + iu);
+                        lc.indices[ii++] = v00; lc.indices[ii++] = v01; lc.indices[ii++] = v11;
+                        lc.indices[ii++] = v00; lc.indices[ii++] = v11; lc.indices[ii++] = v10;
+                    }
+                }
+                lc.vtx_count = vi;
+                lc.idx_count = ii;
+                lc.geom_ox = picker_pos.x;
+                lc.geom_oy = picker_pos.y;
+                lc.geom_size = sv_picker_size;
+                lc.geom_uv_x = uv_white.x;
+                lc.geom_uv_y = uv_white.y;
+                lc.geom_valid = true;
             }
+            ReplayFermiCachedMesh(draw_list, lc.verts, lc.vtx_count, lc.indices, lc.idx_count, picker_pos.x - lc.geom_ox, picker_pos.y - lc.geom_oy);
             RenderFrameBorder(picker_pos, picker_pos + ImVec2(sv_picker_size, sv_picker_size), 0.0f);
             const float r_cur = ImSaturate(S) * ColorFermiRMaxEx(V * tau_max, h_theta, fermi_sr);
             sv_cursor_pos.x = ImClamp(IM_ROUND(picker_pos.x + ImSaturate(r_cur / r_leaf_scale) * sv_picker_size), picker_pos.x + 2, picker_pos.x + sv_picker_size - 2);
@@ -6844,38 +7159,95 @@ bool ImGui::ColorPicker4(const char* label, float col[4], ImGuiColorEditFlags fl
         }
         else
         {
-            // Cylinder view: X = Arc-length Hue [0..1], Y = Chroma u [1..0] at fixed Lightness V
+            // Cylinder view: shared-vertex cached mesh replay
             constexpr int sv_grid = 16;
-            const float tau_v = V * tau_max;
-            ImU32 sv_cols[sv_grid + 1][sv_grid + 1];
-            for (int ix = 0; ix <= sv_grid; ++ix)
+            FermiCylCache& cc = EnsureFermiCylCache(V, fermi_sr, style.Alpha, style_alpha8);
+            const ImVec2 uv_white = GetFontTexUvWhitePixel();
+            if (!cc.geom_valid || cc.geom_size != sv_picker_size || cc.geom_uv_x != uv_white.x || cc.geom_uv_y != uv_white.y)
             {
-                const float th_cell = ColorFermiHueBarToHEx(static_cast<float>(ix) / static_cast<float>(sv_grid), fermi_sr) * 2.0f * IM_PI;
-                const float rm_cell = ColorFermiRMaxEx(tau_v, th_cell, fermi_sr);
+                constexpr int stride = sv_grid + 1;
+                const float cell_sz = sv_picker_size / static_cast<float>(sv_grid);
+                int vi = 0;
                 for (int iy = 0; iy <= sv_grid; ++iy)
-                    sv_cols[iy][ix] = fermi_to_u32(tau_v, (1.0f - static_cast<float>(iy) / static_cast<float>(sv_grid)) * rm_cell, th_cell);
-            }
-            const float cell_sz = sv_picker_size / static_cast<float>(sv_grid);
-            for (int iy = 0; iy < sv_grid; ++iy)
-            {
-                const float y0 = picker_pos.y + static_cast<float>(iy) * cell_sz;
-                const float y1 = (iy == sv_grid - 1) ? (picker_pos.y + sv_picker_size) : (y0 + cell_sz);
-                for (int ix = 0; ix < sv_grid; ++ix)
                 {
-                    const float x0 = picker_pos.x + static_cast<float>(ix) * cell_sz;
-                    const float x1 = (ix == sv_grid - 1) ? (picker_pos.x + sv_picker_size) : (x0 + cell_sz);
-                    draw_list->AddRectFilledMultiColor(ImVec2(x0, y0), ImVec2(x1, y1),
-                        sv_cols[iy][ix], sv_cols[iy][ix + 1], sv_cols[iy + 1][ix + 1], sv_cols[iy + 1][ix]);
+                    const float y = (iy == sv_grid) ? (picker_pos.y + sv_picker_size) : (picker_pos.y + static_cast<float>(iy) * cell_sz);
+                    for (int ix = 0; ix <= sv_grid; ++ix)
+                    {
+                        const float x = (ix == sv_grid) ? (picker_pos.x + sv_picker_size) : (picker_pos.x + static_cast<float>(ix) * cell_sz);
+                        FermiCachedVtx& v = cc.verts[vi++];
+                        v.x   = x;
+                        v.y   = y;
+                        v.u   = uv_white.x;
+                        v.v   = uv_white.y;
+                        v.col = cc.sv_cols[iy][ix];
+                    }
                 }
+                int ii = 0;
+                for (int iy = 0; iy < sv_grid; ++iy)
+                {
+                    const int r0 = iy * stride;
+                    const int r1 = (iy + 1) * stride;
+                    for (int ix = 0; ix < sv_grid; ++ix)
+                    {
+                        const ImDrawIdx v00 = static_cast<ImDrawIdx>(r0 + ix);
+                        const ImDrawIdx v01 = static_cast<ImDrawIdx>(r0 + ix + 1);
+                        const ImDrawIdx v11 = static_cast<ImDrawIdx>(r1 + ix + 1);
+                        const ImDrawIdx v10 = static_cast<ImDrawIdx>(r1 + ix);
+                        cc.indices[ii++] = v00; cc.indices[ii++] = v01; cc.indices[ii++] = v11;
+                        cc.indices[ii++] = v00; cc.indices[ii++] = v11; cc.indices[ii++] = v10;
+                    }
+                }
+                cc.vtx_count = vi;
+                cc.idx_count = ii;
+                cc.geom_ox = picker_pos.x;
+                cc.geom_oy = picker_pos.y;
+                cc.geom_size = sv_picker_size;
+                cc.geom_uv_x = uv_white.x;
+                cc.geom_uv_y = uv_white.y;
+                cc.geom_valid = true;
             }
+            ReplayFermiCachedMesh(draw_list, cc.verts, cc.vtx_count, cc.indices, cc.idx_count, picker_pos.x - cc.geom_ox, picker_pos.y - cc.geom_oy);
             RenderFrameBorder(picker_pos, picker_pos + ImVec2(sv_picker_size, sv_picker_size), 0.0f);
         }
 
         if (fermi_view_mode == 0)
         {
-            // Vertical Hue Bar (96-step uniform-JND arc-length, Red at top)
-            for (int i = 0; i < hue_steps; ++i)
-                draw_list->AddRectFilledMultiColor(ImVec2(bar0_pos_x, picker_pos.y + i * (sv_picker_size / hue_steps)), ImVec2(bar0_pos_x + bars_width, picker_pos.y + (i + 1) * (sv_picker_size / hue_steps)), col_hues[i], col_hues[i], col_hues[i + 1], col_hues[i + 1]);
+            // Vertical Hue Bar (96-step uniform-JND arc-length, shared-vertex cached strip replay)
+            const ImVec2 uv_white = GetFontTexUvWhitePixel();
+            if (!hue_cache.geom_valid || hue_cache.geom_w != bars_width || hue_cache.geom_h != sv_picker_size || hue_cache.geom_uv_x != uv_white.x || hue_cache.geom_uv_y != uv_white.y)
+            {
+                const float dy_step = sv_picker_size / static_cast<float>(hue_steps);
+                int vi = 0;
+                for (int i = 0; i <= hue_steps; ++i)
+                {
+                    const float y = picker_pos.y + static_cast<float>(i) * dy_step;
+                    const ImU32 c = col_hues[i];
+                    FermiCachedVtx& vl = hue_cache.verts[vi++];
+                    vl.x = bar0_pos_x; vl.y = y; vl.u = uv_white.x; vl.v = uv_white.y; vl.col = c;
+                    FermiCachedVtx& vr = hue_cache.verts[vi++];
+                    vr.x = bar0_pos_x + bars_width; vr.y = y; vr.u = uv_white.x; vr.v = uv_white.y; vr.col = c;
+                }
+                int ii = 0;
+                for (int i = 0; i < hue_steps; ++i)
+                {
+                    const ImDrawIdx v00 = static_cast<ImDrawIdx>(i * 2);
+                    const ImDrawIdx v01 = static_cast<ImDrawIdx>(i * 2 + 1);
+                    const ImDrawIdx v10 = static_cast<ImDrawIdx>(i * 2 + 2);
+                    const ImDrawIdx v11 = static_cast<ImDrawIdx>(i * 2 + 3);
+                    hue_cache.indices[ii++] = v00; hue_cache.indices[ii++] = v01; hue_cache.indices[ii++] = v11;
+                    hue_cache.indices[ii++] = v00; hue_cache.indices[ii++] = v11; hue_cache.indices[ii++] = v10;
+                }
+                hue_cache.vtx_count = vi;
+                hue_cache.idx_count = ii;
+                hue_cache.geom_ox = bar0_pos_x;
+                hue_cache.geom_oy = picker_pos.y;
+                hue_cache.geom_w = bars_width;
+                hue_cache.geom_h = sv_picker_size;
+                hue_cache.geom_uv_x = uv_white.x;
+                hue_cache.geom_uv_y = uv_white.y;
+                hue_cache.geom_valid = true;
+            }
+            ReplayFermiCachedMesh(draw_list, hue_cache.verts, hue_cache.vtx_count, hue_cache.indices, hue_cache.idx_count, bar0_pos_x - hue_cache.geom_ox, picker_pos.y - hue_cache.geom_oy);
             float bar0_line_y = IM_ROUND(picker_pos.y + ColorFermiHToHueBarEx(H, fermi_sr) * sv_picker_size);
             RenderFrameBorder(ImVec2(bar0_pos_x, picker_pos.y), ImVec2(bar0_pos_x + bars_width, picker_pos.y + sv_picker_size), 0.0f);
             RenderArrowsForVerticalBar(draw_list, ImVec2(bar0_pos_x - 1, bar0_line_y), ImVec2(bars_triangles_half_sz + 1, bars_triangles_half_sz), bars_width + 2.0f, style.Alpha);
@@ -6887,22 +7259,44 @@ bool ImGui::ColorPicker4(const char* label, float col[4], ImGuiColorEditFlags fl
                 sv_cursor_pos.x = ImClamp(IM_ROUND(picker_pos.x + ColorFermiHToHueBarEx(H, fermi_sr) * sv_picker_size), picker_pos.x + 2, picker_pos.x + sv_picker_size - 2);
                 sv_cursor_pos.y = ImClamp(IM_ROUND(picker_pos.y + ImSaturate(1 - S)      * sv_picker_size), picker_pos.y + 2, picker_pos.y + sv_picker_size - 2);
             }
-            // Vertical Lightness Bar (neutral JND tau from white at top to black at bottom)
+            // Vertical Lightness Bar (neutral JND tau from white at top to black at bottom, shared-vertex cached strip replay)
             constexpr int lum_steps = 32;
-            for (int i = 0; i < lum_steps; ++i)
+            FermiLumBarCache& lum_c = EnsureFermiLumBarCache(fermi_sr, style.Alpha, style_alpha8);
+            const ImVec2 uv_white = GetFontTexUvWhitePixel();
+            if (!lum_c.geom_valid || lum_c.geom_w != bars_width || lum_c.geom_h != sv_picker_size || lum_c.geom_uv_x != uv_white.x || lum_c.geom_uv_y != uv_white.y)
             {
-                const float v0 = 1.0f - static_cast<float>(i) / static_cast<float>(lum_steps);
-                const float v1 = 1.0f - static_cast<float>(i + 1) / static_cast<float>(lum_steps);
-                ImVec4 c0(1, 1, 1, style.Alpha), c1(1, 1, 1, style.Alpha);
-                ColorConvertFermitoRGBEx(H, 0.0f, v0, fermi_sr, c0.x, c0.y, c0.z);
-                ColorConvertFermitoRGBEx(H, 0.0f, v1, fermi_sr, c1.x, c1.y, c1.z);
-                const ImU32 u0 = ColorConvertFloat4ToU32(c0);
-                const ImU32 u1 = ColorConvertFloat4ToU32(c1);
-                draw_list->AddRectFilledMultiColor(
-                    ImVec2(bar0_pos_x, picker_pos.y + i * (sv_picker_size / lum_steps)),
-                    ImVec2(bar0_pos_x + bars_width, picker_pos.y + (i + 1) * (sv_picker_size / lum_steps)),
-                    u0, u0, u1, u1);
+                const float dy_step = sv_picker_size / static_cast<float>(lum_steps);
+                int vi = 0;
+                for (int i = 0; i <= lum_steps; ++i)
+                {
+                    const float y = picker_pos.y + static_cast<float>(i) * dy_step;
+                    const ImU32 c = lum_c.lum_cols[i];
+                    FermiCachedVtx& vl = lum_c.verts[vi++];
+                    vl.x = bar0_pos_x; vl.y = y; vl.u = uv_white.x; vl.v = uv_white.y; vl.col = c;
+                    FermiCachedVtx& vr = lum_c.verts[vi++];
+                    vr.x = bar0_pos_x + bars_width; vr.y = y; vr.u = uv_white.x; vr.v = uv_white.y; vr.col = c;
+                }
+                int ii = 0;
+                for (int i = 0; i < lum_steps; ++i)
+                {
+                    const ImDrawIdx v00 = static_cast<ImDrawIdx>(i * 2);
+                    const ImDrawIdx v01 = static_cast<ImDrawIdx>(i * 2 + 1);
+                    const ImDrawIdx v10 = static_cast<ImDrawIdx>(i * 2 + 2);
+                    const ImDrawIdx v11 = static_cast<ImDrawIdx>(i * 2 + 3);
+                    lum_c.indices[ii++] = v00; lum_c.indices[ii++] = v01; lum_c.indices[ii++] = v11;
+                    lum_c.indices[ii++] = v00; lum_c.indices[ii++] = v11; lum_c.indices[ii++] = v10;
+                }
+                lum_c.vtx_count = vi;
+                lum_c.idx_count = ii;
+                lum_c.geom_ox = bar0_pos_x;
+                lum_c.geom_oy = picker_pos.y;
+                lum_c.geom_w = bars_width;
+                lum_c.geom_h = sv_picker_size;
+                lum_c.geom_uv_x = uv_white.x;
+                lum_c.geom_uv_y = uv_white.y;
+                lum_c.geom_valid = true;
             }
+            ReplayFermiCachedMesh(draw_list, lum_c.verts, lum_c.vtx_count, lum_c.indices, lum_c.idx_count, bar0_pos_x - lum_c.geom_ox, picker_pos.y - lum_c.geom_oy);
             float bar0_line_y = IM_ROUND(picker_pos.y + ImSaturate(1.0f - V) * sv_picker_size);
             RenderFrameBorder(ImVec2(bar0_pos_x, picker_pos.y), ImVec2(bar0_pos_x + bars_width, picker_pos.y + sv_picker_size), 0.0f);
             RenderArrowsForVerticalBar(draw_list, ImVec2(bar0_pos_x - 1, bar0_line_y), ImVec2(bars_triangles_half_sz + 1, bars_triangles_half_sz), bars_width + 2.0f, style.Alpha);
